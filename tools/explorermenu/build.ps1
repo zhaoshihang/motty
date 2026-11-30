@@ -62,7 +62,7 @@ $config = @"
 #define MOTTY_MENU_EXE L"$base.exe"
 "@
 [IO.File]::WriteAllText((Join-Path $work 'MenuConfig.h'), $config, $utf8)
-& cl.exe /nologo /LD /MT /EHsc /std:c++17 /utf-8 /O2 /W4 /guard:cf "/I$work" "/Fo$work\OpenHere.obj" (Join-Path $PSScriptRoot 'OpenHere.cpp') /link /guard:cf "/DEF:$PSScriptRoot\OpenHere.def" "/OUT:$work\OpenHere.dll" "/IMPLIB:$work\OpenHere.lib" ole32.lib shlwapi.lib uuid.lib runtimeobject.lib
+& cl.exe /nologo /LD /MT /EHsc /std:c++17 /utf-8 /O2 /W4 /guard:cf "/I$work" "/Fo$work\OpenHere.obj" (Join-Path $PSScriptRoot 'OpenHere.cpp') /link /guard:cf "/DEF:$PSScriptRoot\OpenHere.def" "/OUT:$work\OpenHere.dll" "/IMPLIB:$work\OpenHere.lib" ole32.lib shlwapi.lib user32.lib uuid.lib runtimeobject.lib
 if ($LASTEXITCODE) { throw 'Cannot build the Explorer command DLL.' }
 Copy-Item -LiteralPath (Join-Path $work 'OpenHere.dll') -Destination $out -Force
 Copy-Item -LiteralPath (Join-Path $root 'assets\icon-tile.png') -Destination (Join-Path $out 'Logo.png') -Force

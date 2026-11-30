@@ -2,11 +2,14 @@ package workbench
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
@@ -68,6 +71,11 @@ func (state *State) offerActionsAt(session *Session, position term.Position) {
 	}
 	token := session.term.screen.TokenAt(position)
 	found := classifyToken(token, user)
+	// A web address leads the menu, the way Git Bash's (mintty's) Open does:
+	// the selected text when it is one, else the link under the pointer.
+	if link, ok := terminalMenuLink(session.term, position); ok {
+		found = append([]detected{{kind: actionBrowser, target: link, label: link}, {kind: actionCopy, target: link, label: link}}, found...)
+	}
 	if session.isLocal() && session.wslDistro() == "" && !offersPlace(found) {
 		// A path in a local terminal is an entry of this computer, so the
 		// system's file manager shows it where the text says it is; the file
@@ -81,12 +89,53 @@ func (state *State) offerActionsAt(session *Session, position term.Position) {
 		if menu.count == maxMenuActions {
 			break
 		}
-		if !state.actionAvailable(session, item) {
+		if !state.actionAvailable(session, item) || slices.Contains(menu.found[:menu.count], item) {
 			continue
 		}
 		menu.found[menu.count] = item
 		menu.count++
 	}
+}
+
+// maxMenuLink bounds the selected text that is read as a web address.
+const maxMenuLink = 2048
+
+// terminalMenuLink is the web address the menu offers to open: the selection,
+// when it holds exactly one address, or else the link (detected or OSC 8)
+// under the pointer.
+func terminalMenuLink(terminal *terminal, position term.Position) (string, bool) {
+	if terminal.selection.selected {
+		if link, ok := selectedLink(terminal.selection.text(terminal.screen)); ok {
+			return link, true
+		}
+	}
+	if link, ok := terminal.screen.LinksAt(terminalLinkPosition(terminal.screen, position)); ok && link.Target != "" {
+		return link.Target, true
+	}
+	return "", false
+}
+
+// selectedLink reads selected text as one web address. A bare www. name is
+// taken for an http one, as browsers do.
+func selectedLink(text string) (string, bool) {
+	text = strings.TrimSpace(text)
+	if text == "" || len(text) > maxMenuLink || strings.IndexFunc(text, unicode.IsSpace) >= 0 {
+		return "", false
+	}
+	text = strings.TrimRight(text, ".,;:!?\"'>)]}")
+	lower := strings.ToLower(text)
+	switch {
+	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"), strings.HasPrefix(lower, "ftp://"):
+	case strings.HasPrefix(lower, "www."):
+		text = "http://" + text
+	default:
+		return "", false
+	}
+	parsed, err := url.Parse(text)
+	if err != nil || parsed.Hostname() == "" {
+		return "", false
+	}
+	return text, true
 }
 
 // offersPlace reports whether the text already reads as an address to reach

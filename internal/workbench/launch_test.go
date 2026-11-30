@@ -467,6 +467,74 @@ func TestWithoutALoginHookTheSettingIsAbsent(t *testing.T) {
 	if contains(texts, state.messages.Tools.GeneralLogin) {
 		t.Fatal("a login row without a way to change it")
 	}
+	if contains(texts, state.messages.Tools.GeneralExplorerMenu) {
+		t.Fatal("an explorer menu row without a hook")
+	}
+}
+
+func TestExplorerMenuAutoSetupToggleAndWin11Upgrade(t *testing.T) {
+	_, options := newWorld(t)
+	status := ExplorerMenuStatus{ModernAvailable: true, NeedsElevation: true}
+	var setCalls int
+	var modernErr error
+	options.ExplorerMenu = &ExplorerMenu{
+		Status: func() ExplorerMenuStatus { return status },
+		Set: func(want bool) (ExplorerMenuStatus, error) {
+			setCalls++
+			status.Enabled = want
+			if !want {
+				status.Modern = false
+			}
+			return status, nil
+		},
+		EnableModern: func() (ExplorerMenuStatus, error) {
+			if modernErr != nil {
+				return status, modernErr
+			}
+			status.Enabled = true
+			status.Modern = true
+			status.NeedsElevation = false
+			return status, nil
+		},
+	}
+	state := newTestState(t, options)
+	waitUpdate(t, state, func() bool { return state.explorerMenuSetup })
+	if setCalls != 1 || !state.explorerMenu.Enabled || state.explorerMenu.Modern {
+		t.Fatalf("after first-launch auto-setup: setCalls=%d status=%+v", setCalls, state.explorerMenu)
+	}
+
+	openGeneralSettings(state)
+	_, texts := paintedTexts(state)
+	if !contains(texts, state.messages.Tools.GeneralExplorerMenu) || !contains(texts, state.messages.Tools.GeneralExplorerMenuModern) {
+		t.Fatalf("missing explorer menu rows: %q", texts)
+	}
+
+	// Failed elevation keeps classic menu active and reports the error.
+	modernErr = errors.New("cancelled")
+	state.Click(hitSettingsExplorerMenuModern)
+	waitUpdate(t, state, func() bool { return !state.explorerMenuBusy })
+	if state.explorerMenu.Modern || !state.explorerMenu.Enabled || !strings.Contains(state.status, "cancelled") {
+		t.Fatalf("failed modern upgrade: status=%+v msg=%q", state.explorerMenu, state.status)
+	}
+
+	// Successful Win11 upgrade hides the upgrade row and marks modern active.
+	modernErr = nil
+	state.Click(hitSettingsExplorerMenuModern)
+	waitUpdate(t, state, func() bool { return !state.explorerMenuBusy })
+	if !state.explorerMenu.Modern {
+		t.Fatalf("expected modern menu active: %+v", state.explorerMenu)
+	}
+	_, texts = paintedTexts(state)
+	if contains(texts, state.messages.Tools.GeneralExplorerMenuModern) {
+		t.Fatalf("upgrade row still shown after modern menu became active")
+	}
+
+	// Toggling off disables the menu.
+	state.Click(hitSettingsExplorerMenuToggle)
+	waitUpdate(t, state, func() bool { return !state.explorerMenuBusy })
+	if state.explorerMenu.Enabled || state.explorerMenu.Modern {
+		t.Fatalf("expected menu disabled: %+v", state.explorerMenu)
+	}
 }
 
 func TestAWaitingRequestStartsWhenTheDialogIsClosedByAKey(t *testing.T) {

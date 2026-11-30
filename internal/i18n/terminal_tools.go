@@ -669,6 +669,15 @@ type ToolsMessages struct {
 	LaunchXshellEmptyFmt            string // base name
 	GeneralLogin                    string
 	GeneralLoginDescription         string
+	GeneralExplorerMenu             string
+	GeneralExplorerMenuDescription  string
+	GeneralExplorerMenuClassicDesc  string
+	GeneralExplorerMenuModernDesc   string
+	GeneralExplorerMenuModern       string
+	GeneralExplorerMenuModernElevate string
+	GeneralExplorerMenuModernAction string
+	GeneralExplorerMenuModernEnable string
+	ExplorerMenuFailedFmt           string // error
 	GeneralClose                    string
 	GeneralCloseDescription         string
 	GeneralCloseTray                string

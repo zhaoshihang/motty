@@ -94,8 +94,15 @@ public:
         args += L".\"";
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION process{};
-        if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
+        if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &startup, &process))
             return HRESULT_FROM_WIN32(GetLastError());
+        // Explorer lends this surrogate its right to the foreground for the
+        // invocation. Pass it on before the process runs: Motty usually runs
+        // already, and the process started here hands the folder to that copy
+        // and passes the right on again, so the window comes forward instead
+        // of flashing in the taskbar.
+        AllowSetForegroundWindow(process.dwProcessId);
+        ResumeThread(process.hThread);
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
         return S_OK;

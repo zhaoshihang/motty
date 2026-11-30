@@ -819,9 +819,12 @@ type State struct {
 	launchBacklog [][]string
 	launchTarget  connection
 	update        updateState
-	updateAtStart bool
-	updateStarted bool
-	loginOn       bool
+	updateAtStart     bool
+	updateStarted     bool
+	loginOn           bool
+	explorerMenu      ExplorerMenuStatus
+	explorerMenuBusy  bool
+	explorerMenuSetup bool
 	closeAction   closeAction
 	// keepWindows is what quitting does with this window's record for the next
 	// launch: keep it, discard it, or ask first.
@@ -1360,6 +1363,7 @@ func New(options Options) *State {
 	state.validateTerminalFont()
 	state.validateInterfaceFont()
 	state.loginOn = state.settingsLoginEnabled()
+	state.initExplorerMenu()
 	state.starting = false
 	if state.options.Group != nil {
 		state.options.Group.join(state)

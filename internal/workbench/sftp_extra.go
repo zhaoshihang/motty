@@ -720,6 +720,7 @@ func (state *State) restoreSFTPSettings(saved savedState) {
 	state.keepWindows = keepWindowsPolicyFromString(saved.KeepWindowsOnExit)
 	state.relaunchAction = relaunchActionFromString(saved.RelaunchAction)
 	state.trayHintShown = saved.TrayHintShown
+	state.explorerMenuSetup = saved.ExplorerMenuSetup
 	state.update.skipped = saved.UpdateSkipped
 	clear(state.sftpBookmarks)
 	state.sftpBookmarks = state.sftpBookmarks[:0]

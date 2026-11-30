@@ -3,7 +3,34 @@ $ErrorActionPreference = 'Stop'
 $root = $env:MOTTY_MENU_ROOT
 $menu = Join-Path $root ($env:MOTTY_MENU_BASE + '.explorer')
 $layout = Join-Path $menu 'AppxManifest.xml'
-$install = $env:MOTTY_MENU_ACTION -eq 'register'
+$action = $env:MOTTY_MENU_ACTION
+$install = $action -eq 'register'
+$devMode = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue
+
+if ($action -eq 'status') {
+    $registered = $false
+    $manager = [Windows.Management.Deployment.PackageManager,Windows.Management.Deployment,ContentType=WindowsRuntime]::new()
+    foreach ($pkg in Get-AppxPackage -Name $env:MOTTY_MENU_ID) {
+        $external = $manager.FindPackageForUser('', $pkg.PackageFullName).EffectiveExternalPath
+        if ($external -eq $root -and $pkg.Status -eq 'Ok') {
+            $registered = $true
+            break
+        }
+    }
+    if ($registered) {
+        Write-Output 'registered'
+    }
+    $cer = Join-Path $menu 'Publisher.cer'
+    if (!($env:MOTTY_MENU_BASE -eq 'motty-dev' -and $devMode -eq 1) -and (Test-Path -LiteralPath $cer -PathType Leaf)) {
+        $thumb = ([Security.Cryptography.X509Certificates.X509Certificate2]::new($cer)).Thumbprint
+        $trusted = (Test-Path "Cert:\LocalMachine\TrustedPeople\$thumb") -or (Test-Path "Cert:\LocalMachine\Root\$thumb")
+        if (!$trusted) {
+            Write-Output 'cert-untrusted'
+        }
+    }
+    return
+}
+
 if ($install) {
     $identity = ([xml][IO.File]::ReadAllText($layout)).Package.Identity
 }
@@ -12,7 +39,9 @@ $manager = [Windows.Management.Deployment.PackageManager,Windows.Management.Depl
 foreach ($pkg in Get-AppxPackage -Name $env:MOTTY_MENU_ID) {
     $external = $manager.FindPackageForUser('', $pkg.PackageFullName).EffectiveExternalPath
     if ($external -ne $root) {
-        if ($install) { throw "Unregister the existing menu in $external before moving it to $root." }
+        if ($install -or !$external -or !(Test-Path -LiteralPath $external -PathType Container)) {
+            Remove-AppxPackage -Package $pkg.PackageFullName
+        }
         continue
     }
     if (!$install) {
@@ -25,7 +54,6 @@ foreach ($pkg in Get-AppxPackage -Name $env:MOTTY_MENU_ID) {
 }
 if (!$install) { return }
 
-$devMode = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue
 if ($env:MOTTY_MENU_BASE -eq 'motty-dev' -and $devMode -eq 1) {
     Add-AppxPackage -Register -Path $layout -ExternalLocation $root
 } else {

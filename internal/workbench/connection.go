@@ -246,6 +246,9 @@ type Options struct {
 	// StartAtLogin reads and changes starting the program at login. Nil hides
 	// the setting.
 	StartAtLogin *LoginStart
+	// ExplorerMenu manages the Windows Explorer context menu. Nil hides the
+	// setting on other platforms.
+	ExplorerMenu *ExplorerMenu
 	// StatusArea reports whether the application has an icon in the status
 	// area, which is what makes "stay there on close" a choice. Nil, or false,
 	// hides the setting.

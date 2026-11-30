@@ -297,6 +297,9 @@ git -C "$viva_repo" worktree add -q --detach "$work/viva" "$viva_ref"
 # committed source, without downloading or copying the object database.
 git clone -q --shared --no-checkout "$here" "$work/motty"
 git -C "$work/motty" checkout -q --detach "$commit"
+if want windows && [ -f "$work/motty/tools/nsispatch/main.go" ]; then
+	(cd "$work/motty" && go run ./tools/nsispatch ../viva/tools/winpkg/nsis.go)
+fi
 (cd "$work/viva" && go build -o "$work/viva-cli" ./cmd/viva)
 
 cd "$work/motty"

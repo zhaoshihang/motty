@@ -41,8 +41,10 @@ var (
 )
 
 var (
-	hitSettingsLoginToggle       = tree.ID(launchHits, "settings-login")
-	hitUpdateAddress             = tree.ID(launchHits, "settings-update-address")
+	hitSettingsLoginToggle        = tree.ID(launchHits, "settings-login")
+	hitSettingsExplorerMenuToggle = tree.ID(launchHits, "settings-explorer-menu")
+	hitSettingsExplorerMenuModern = tree.ID(launchHits, "settings-explorer-menu-modern")
+	hitUpdateAddress              = tree.ID(launchHits, "settings-update-address")
 	hitUpdateAddressSave         = tree.ID(launchHits, "settings-update-address-save")
 	hitSettingsUpdateCheck       = tree.ID(launchHits, "settings-update-check")
 	hitSettingsUpdateDownload    = tree.ID(launchHits, "settings-update-download")
@@ -56,6 +58,21 @@ var (
 type LoginStart struct {
 	Enabled func() (bool, error)
 	Set     func(bool) error
+}
+
+// ExplorerMenuStatus describes the Windows Explorer right-click menu state.
+type ExplorerMenuStatus struct {
+	Enabled         bool
+	Modern          bool
+	ModernAvailable bool
+	NeedsElevation  bool
+}
+
+// ExplorerMenu manages the Windows Explorer "Open Motty shell here" context menu.
+type ExplorerMenu struct {
+	Status       func() ExplorerMenuStatus
+	Set          func(bool) (ExplorerMenuStatus, error)
+	EnableModern func() (ExplorerMenuStatus, error)
 }
 
 // launchText turns a command line into the text a connection is parsed from, and
@@ -336,6 +353,62 @@ func (state *State) paintLoginSetting(page *settingsPage) {
 	page.toggleRow(m.GeneralLogin, m.GeneralLoginDescription, state.loginOn, hitSettingsLoginToggle)
 }
 
+// initExplorerMenu queries the Windows Explorer menu state in the background.
+// On a fresh setup where the installer did not register the menu (for example
+// a portable copy), it registers the menu once without requesting elevation.
+func (state *State) initExplorerMenu() {
+	menu := state.options.ExplorerMenu
+	if menu == nil || menu.Status == nil {
+		return
+	}
+	needsSetup := !state.explorerMenuSetup
+	go func() {
+		status := menu.Status()
+		var err error
+		if needsSetup && !status.Enabled && menu.Set != nil {
+			status, err = menu.Set(true)
+		}
+		state.aiPost(func(state *State) {
+			if state.closed {
+				return
+			}
+			state.explorerMenu = status
+			if needsSetup && err == nil {
+				state.explorerMenuSetup = true
+				state.save()
+			}
+			if state.options.Invalidate != nil {
+				state.options.Invalidate()
+			}
+		})
+	}()
+}
+
+// paintExplorerMenuSetting shows the Windows Explorer context menu toggle and,
+// on Windows 11 when only the classic menu is active, an action to enable the
+// top-level menu.
+func (state *State) paintExplorerMenuSetting(page *settingsPage) {
+	m := state.messages.Tools
+	desc := m.GeneralExplorerMenuDescription
+	switch {
+	case state.explorerMenu.Modern:
+		desc = m.GeneralExplorerMenuModernDesc
+	case state.explorerMenu.Enabled && state.explorerMenu.ModernAvailable:
+		desc = m.GeneralExplorerMenuClassicDesc
+	}
+	page.toggleRow(m.GeneralExplorerMenu, desc, state.explorerMenu.Enabled, hitSettingsExplorerMenuToggle)
+	if state.explorerMenu.Enabled && state.explorerMenu.ModernAvailable && !state.explorerMenu.Modern {
+		modernDesc := m.GeneralExplorerMenuModernAction
+		if state.explorerMenu.NeedsElevation {
+			modernDesc = m.GeneralExplorerMenuModernElevate
+		}
+		page.actionRow(m.GeneralExplorerMenuModern, modernDesc, false, components.ButtonAction{
+			ID: hitSettingsExplorerMenuModern, Label: m.GeneralExplorerMenuModernEnable,
+			Variant: components.ButtonOutline, Disabled: state.explorerMenuBusy,
+		})
+	}
+}
+
 // paintUpdateRows declares the update controls as rows of a settings card. They
 // are the About page's, beside the version facts they act on.
 func (state *State) paintUpdateRows(page *settingsPage) {
@@ -399,6 +472,54 @@ func (state *State) clickLaunchSettings(id gfx.ID) bool {
 		} else {
 			state.loginOn = want
 		}
+	case hitSettingsExplorerMenuToggle:
+		menu := state.options.ExplorerMenu
+		if menu == nil || menu.Set == nil || state.explorerMenuBusy {
+			return true
+		}
+		want := !state.explorerMenu.Enabled
+		state.explorerMenuBusy = true
+		go func() {
+			status, err := menu.Set(want)
+			state.aiPost(func(state *State) {
+				if state.closed {
+					return
+				}
+				state.explorerMenuBusy = false
+				state.explorerMenu = status
+				if err != nil {
+					state.status = fmt.Sprintf(state.messages.Tools.ExplorerMenuFailedFmt, err)
+				} else if !state.explorerMenuSetup {
+					state.explorerMenuSetup = true
+					state.save()
+				}
+				if state.options.Invalidate != nil {
+					state.options.Invalidate()
+				}
+			})
+		}()
+	case hitSettingsExplorerMenuModern:
+		menu := state.options.ExplorerMenu
+		if menu == nil || menu.EnableModern == nil || state.explorerMenuBusy {
+			return true
+		}
+		state.explorerMenuBusy = true
+		go func() {
+			status, err := menu.EnableModern()
+			state.aiPost(func(state *State) {
+				if state.closed {
+					return
+				}
+				state.explorerMenuBusy = false
+				state.explorerMenu = status
+				if err != nil {
+					state.status = fmt.Sprintf(state.messages.Tools.ExplorerMenuFailedFmt, err)
+				}
+				if state.options.Invalidate != nil {
+					state.options.Invalidate()
+				}
+			})
+		}()
 	case hitUpdateAddressSave:
 		if state.update.source == update.SourceCustom {
 			address := strings.TrimSpace(state.update.addressDraft)

@@ -79,6 +79,9 @@ func main() {
 			fatal(err)
 		}
 	} else {
+		if !background {
+			allowForegroundHandoff()
+		}
 		primary, claim, err := claimLaunch(datadir.Current().Dir, handoffArguments(args, background), func(more []string) {
 			windows.launch(more)
 		})
@@ -431,6 +434,7 @@ func openWorkbenchWindow(application *app.Application, status *tray, hub *workbe
 		PreferredLanguages: preferredLanguages,
 		Raise:              func() { mainWindow.Show() },
 		StartAtLogin:       loginStart(),
+		ExplorerMenu:       explorerMenuControl(),
 		StatusArea:         status.hasStatusArea,
 		SetAppIcon: func(icon app.WindowIcon) {
 			icon = desktopWindowIcon(icon)

@@ -157,6 +157,12 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	if state.options.StartAtLogin != nil {
 		row(settingsGeneral, tools.GeneralLogin, tools.GeneralLoginDescription)
 	}
+	if state.options.ExplorerMenu != nil {
+		row(settingsGeneral, tools.GeneralExplorerMenu, tools.GeneralExplorerMenuDescription)
+		if state.explorerMenu.ModernAvailable {
+			row(settingsGeneral, tools.GeneralExplorerMenuModern, tools.GeneralExplorerMenuModernAction)
+		}
+	}
 	if state.closeActionVisible() {
 		row(settingsGeneral, tools.GeneralClose, tools.GeneralCloseDescription)
 	}
