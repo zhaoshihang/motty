@@ -490,7 +490,7 @@ fi
 manifest_repo=${GITHUB_REPOSITORY:-}
 if [ -z "$manifest_repo" ]; then
 	manifest_repo=$(git -C "$here" remote get-url origin 2>/dev/null \
-		| sed -E 's#(git@|https://)github.com[:/]([^/]+/[^/]+?)(\.git)?$#\2#' || true)
+		| sed -E 's/\.git$//; s#(git@|https://)github.com[:/]([^/]+/[^/]+)$#\2#' || true)
 fi
 write_manifest=0
 if want mac && want linux && want windows; then

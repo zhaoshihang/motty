@@ -266,7 +266,7 @@ func manifest(args []string) error {
 		return err
 	}
 	version := strings.TrimPrefix(strings.TrimSpace(*versionFlag), "v")
-	repoSlug := strings.Trim(strings.TrimSpace(*repo), "/")
+	repoSlug := strings.TrimSuffix(strings.Trim(strings.TrimSpace(*repo), "/"), ".git")
 	if version == "" || *dir == "" || strings.Count(repoSlug, "/") != 1 {
 		return errors.New("manifest needs -version, -dir and -repo owner/name")
 	}
