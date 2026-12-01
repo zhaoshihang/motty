@@ -20,7 +20,7 @@ import (
 var backupPreferenceTypes = func() map[string]reflect.Type {
 	names := strings.Fields(`
 		language theme icon_color terminal_transparency corners background_output_alerts tab_orientation tab_double_click
-		tab_numbers hidden_nav terminal_only vertical_tabs_auto_hide vertical_tabs_grouping vertical_tabs_width
+		tab_numbers hidden_nav nav_order terminal_only vertical_tabs_auto_hide vertical_tabs_grouping vertical_tabs_width
 		desktop_fullscreen_bar_auto_hide desktop_fullscreen_bar_dock desktop_fullscreen_bar_x desktop_fullscreen_bar_y
 		recent_connect_sort local_shells_expanded local_shortcuts local_shell local_shell_args hidden_shells local_start
 		network_proxy ssh_agent terminalOption terminal_font_size interface_text_size interface_font
@@ -33,7 +33,7 @@ var backupPreferenceTypes = func() map[string]reflect.Type {
 		terminal_toolbar_position toast_position terminal_toolbar_size terminal_bell_off terminal_ligatures_off
 		terminal_paste_confirm_off terminal_input_click_off terminal_link_plain_click ai_panel_width ai_composer_height monitor_panel_width
 		terminal_scheme terminal_scheme_dark terminal_scheme_light appearance_follow_terminal terminal_padding terminal_gutter terminal_intense
-		terminal_line_height terminal_scrollbar_size terminal_notifications terminal_paste_image terminal_password_hint terminal_close_confirm
+		terminal_line_height terminal_line_height_percent terminal_scrollbar_size terminal_notifications terminal_paste_image terminal_password_hint terminal_close_confirm
 		close_window_confirm sftp_parallel sftp_keep_times sftp_follow sftp_terminal_follow sftp_path_input
 		sftp_panel_auto_open sftp_clear_uploads sftp_transfer_auto_open_off sftp_directory_tree sftp_hidden_off sftp_local_show_hidden
 		sftp_panel_side panel_docks sftp_panel_width sftp_window_order sftp_open_mode
@@ -42,7 +42,7 @@ var backupPreferenceTypes = func() map[string]reflect.Type {
 		ssh_browser highlight_builtin highlight_off command_history command_suggest_off command_accept_hint_off
 		command_completion_mode command_inline_suggest_off session_logs_off shortcut_version
 		shortcut_defaults_generation shortcuts host_view host_order host_side_width host_tree_open hosts_panel_open
-		hosts_panel_width mux_panel_open mux_panel_width mux_kind host_privacy host_privacy_show_name host_privacy_show_address host_privacy_show_user
+		hosts_panel_width mux_panel_open mux_panel_width mux_kind hidden_host_tags custom_host_tags host_privacy host_privacy_show_name host_privacy_show_address host_privacy_show_user
 		commands_shown commands_side commands_sidebar_left commands_sort commands_width commands_rows
 	`)
 	types := make(map[string]reflect.Type, len(names))
