@@ -470,6 +470,11 @@ signing_key=
 if [ -n "${MOTTY_UPDATE_SIGNING_KEY:-}" ]; then
 	signing_key=$work/update.key
 	(umask 077 && printf '%s\n' "$MOTTY_UPDATE_SIGNING_KEY" >"$signing_key")
+elif [ -n "${MOTTY_UPDATE_SIGNING_KEY_FILE:-}" ]; then
+	[ -f "$MOTTY_UPDATE_SIGNING_KEY_FILE" ] || { echo "no such signing key: $MOTTY_UPDATE_SIGNING_KEY_FILE" >&2; exit 1; }
+	signing_key=$MOTTY_UPDATE_SIGNING_KEY_FILE
+elif [ -n "${HOME:-}" ] && [ -f "$HOME/.motty/updater-signing.key" ]; then
+	signing_key=$HOME/.motty/updater-signing.key
 elif [ -n "$tag" ]; then
 	echo "MOTTY_UPDATE_SIGNING_KEY is not set: refusing to upload a release that cannot be updated in place" >&2
 	exit 1
@@ -482,7 +487,29 @@ if [ -n "$signing_key" ]; then
 	(cd "$work/motty" && go run ./tools/updatesign verify -version "$version" -dir "$out")
 fi
 
+manifest_repo=${GITHUB_REPOSITORY:-}
+if [ -z "$manifest_repo" ]; then
+	manifest_repo=$(git -C "$here" remote get-url origin 2>/dev/null \
+		| sed -E 's#(git@|https://)github.com[:/]([^/]+/[^/]+?)(\.git)?$#\2#' || true)
+fi
+write_manifest=0
 if want mac && want linux && want windows; then
+	write_manifest=1
+elif [ -z "${GITHUB_ACTIONS:-}" ]; then
+	write_manifest=1
+fi
+if [ "$write_manifest" = 1 ]; then
+	if [ -n "$signing_key" ] && [ -n "$manifest_repo" ]; then
+		manifest_args=(-version "$version" -dir "$out" -repo "$manifest_repo")
+		manifest_notes=$notes
+		if [ -z "$manifest_notes" ] && [ -f "$work/motty/docs/releases/$version.md" ]; then
+			manifest_notes=$work/motty/docs/releases/$version.md
+		elif [ -n "$manifest_notes" ] && [ ! -f "$manifest_notes" ] && [ -f "$here/$manifest_notes" ]; then
+			manifest_notes=$here/$manifest_notes
+		fi
+		[ -z "$manifest_notes" ] || manifest_args+=(-notes "$manifest_notes")
+		(cd "$work/motty" && go run ./tools/updatesign manifest "${manifest_args[@]}")
+	fi
 	(cd "$out" && rm -f SHA256SUMS && sums_packages > SHA256SUMS)
 else
 	echo "   no SHA256SUMS: this run builds only $platforms; run --sums TAG when every platform is uploaded"
@@ -499,12 +526,13 @@ cd "$here"
 
 echo "== release $tag"
 assets=("$out"/motty*)
-# Only a run that built every platform in one place uploads a manifest. The
-# finalize step signs the whole matrix into one SIGNATURES; a per-platform one
-# would be overwritten by the other build job and leave its packages unsigned.
+# Only a run that built every platform in one place (or a local single-machine
+# release) uploads manifests. The CI finalize step signs the whole matrix into
+# one SIGNATURES; a per-platform one would be overwritten by the other build job.
 if [ -f "$out/SHA256SUMS" ]; then
 	assets+=("$out/SHA256SUMS")
 	[ ! -f "$out/SIGNATURES" ] || assets+=("$out/SIGNATURES")
+	[ ! -f "$out/latest.json" ] || assets+=("$out/latest.json")
 fi
 if gh release view "$tag" >/dev/null 2>&1; then
 	gh release upload "$tag" --clobber "${assets[@]}"

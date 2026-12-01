@@ -392,6 +392,7 @@ func (f feedTransport) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestCustomGitHubFeedOnlyChecksTheChosenRepository(t *testing.T) {
 	const api = "https://api.github.com/repos/team/motty/releases/latest"
+	const manifest = "https://github.com/team/motty/releases/latest/download/latest.json"
 	const page = "https://github.com/team/motty/releases/tag/v1.2.3"
 	for _, input := range []string{"team/motty", " https://github.com/team/motty.git ", "https://github.com/team/motty/releases/", "https://github.com/team/motty/releases/latest", api} {
 		feed, github, err := CustomFeed(input)
@@ -404,13 +405,19 @@ func TestCustomGitHubFeedOnlyChecksTheChosenRepository(t *testing.T) {
 			t.Errorf("accepted invalid source %q", input)
 		}
 	}
-	status, calls := http.StatusOK, 0
+	status, apiCalls, manifestCalls := http.StatusOK, 0, 0
 	client := &http.Client{Transport: feedTransport(func(r *http.Request) (*http.Response, error) {
-		calls++
-		if r.URL.String() != api {
-			t.Fatalf("requested %s", r.URL)
+		switch r.URL.String() {
+		case manifest:
+			manifestCalls++
+			return &http.Response{StatusCode: http.StatusNotFound, Status: "404 Not Found", Body: io.NopCloser(strings.NewReader("not found"))}, nil
+		case api:
+			apiCalls++
+			return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(`{"tag_name":"v1.2.3","html_url":"` + page + `","body":"fork notes"}`))}, nil
+		default:
+			t.Fatalf("requested unexpected URL %s", r.URL)
+			return nil, nil
 		}
-		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"tag_name":"v1.2.3","html_url":"` + page + `","body":"fork notes"}`))}, nil
 	})}
 	release, err := CheckPackageFrom(context.Background(), client, "windows", "amd64", PackageArchive, SourceCustom, "team/motty")
 	if err != nil || release.URL != page || release.Notes != "fork notes" || release.Asset.Has() {
@@ -418,8 +425,43 @@ func TestCustomGitHubFeedOnlyChecksTheChosenRepository(t *testing.T) {
 	}
 	status = http.StatusNotFound
 	_, err = CheckPackageFrom(context.Background(), client, "windows", "amd64", PackageArchive, SourceCustom, "team/motty")
-	if !errors.Is(err, ErrNoRelease) || calls != 2 {
-		t.Fatalf("missing repository: %d requests, error %v", calls, err)
+	if !errors.Is(err, ErrNoRelease) || manifestCalls != 2 || apiCalls != 2 {
+		t.Fatalf("missing repository: manifest %d, api %d, error %v", manifestCalls, apiCalls, err)
+	}
+}
+
+func TestCustomGitHubFeedUsesSignedReleaseManifestForInPlaceUpdates(t *testing.T) {
+	const manifest = "https://github.com/team/motty/releases/latest/download/latest.json"
+	signature := base64.StdEncoding.EncodeToString([]byte("minisign armour"))
+	body := `{"version":"1.2.3","tag":"v1.2.3","source":"https://github.com/team/motty/releases/tag/v1.2.3","notes":"## Fork release","files":[` +
+		`{"name":"motty-windows-amd64-setup.exe","size":456,"sha256":"` + goodHash + `","signature":"` + signature + `","url":"https://evil.example/setup.exe"},` +
+		`{"name":"motty-windows-amd64.zip","size":789,"sha256":"` + goodHash + `","signature":"` + signature + `"}]}`
+	client := &http.Client{Transport: feedTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != manifest {
+			t.Fatalf("requested %s, expected only %s", r.URL, manifest)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+
+	setup, err := CheckPackageFrom(context.Background(), client, "windows", "amd64", PackageArchive, SourceCustom, "https://github.com/team/motty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSetup := "https://github.com/team/motty/releases/download/v1.2.3/motty-1.2.3-windows-amd64-setup.exe"
+	if setup.Version != "1.2.3" || setup.Notes != "## Fork release" || !setup.PlatformPackageChecked ||
+		!setup.Asset.Signed() || setup.Asset.Name != "motty-1.2.3-windows-amd64-setup.exe" ||
+		setup.Asset.URL != wantSetup || setup.Asset.Size != 456 || setup.Asset.SHA256 != goodHash {
+		t.Fatalf("setup release = %+v, want %s", setup, wantSetup)
+	}
+
+	portable, err := CheckPackageFrom(context.Background(), client, "windows", "amd64", PackagePortable, SourceCustom, "team/motty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPortable := "https://github.com/team/motty/releases/download/v1.2.3/motty-1.2.3-windows-amd64.zip"
+	if !portable.Asset.Signed() || portable.Asset.Name != "motty-1.2.3-windows-amd64.zip" ||
+		portable.Asset.URL != wantPortable || portable.Asset.Size != 789 {
+		t.Fatalf("portable release = %+v, want %s", portable, wantPortable)
 	}
 }
 

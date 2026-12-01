@@ -27,7 +27,7 @@ import (
 )
 
 // Current is the version of this build. A test keeps it equal to viva.toml's.
-const Current = "0.4.32"
+const Current = "0.4.33"
 
 // Feed is the GitHub release the project publishes its builds to.
 const Feed = "https://api.github.com/repos/t8y2/motty/releases/latest"
@@ -276,7 +276,7 @@ func CheckPackageFrom(ctx context.Context, client *http.Client, goos, goarch str
 			return Release{}, err
 		}
 		if github {
-			return Latest(ctx, client, feed)
+			return checkGitHubPackage(ctx, client, feed, goos, goarch, pkg)
 		}
 		return latestMirrorPackage(ctx, client, feed, goos, goarch, pkg)
 	}
@@ -628,7 +628,35 @@ func LatestMirror(ctx context.Context, client *http.Client, feed, goos, goarch s
 	return latestMirrorPackage(ctx, client, feed, goos, goarch, PackageArchive)
 }
 
+// checkGitHubPackage checks the signed latest.json asset attached to the
+// repository's latest GitHub release so forks can update in place without a
+// separate mirror host, falling back to the GitHub API release page when no
+// manifest is published.
+func checkGitHubPackage(ctx context.Context, client *http.Client, apiFeed, goos, goarch string, pkg Package) (Release, error) {
+	if manifestURL, assetURL, ok := githubManifestURL(apiFeed); ok {
+		manifestCtx, cancelManifest := context.WithTimeout(ctx, feedAttemptTimeout)
+		release, err := latestMirrorPackageAt(manifestCtx, client, manifestURL, goos, goarch, pkg, assetURL)
+		cancelManifest()
+		if err == nil {
+			return release, nil
+		}
+	}
+	apiCtx, cancelAPI := context.WithTimeout(ctx, feedAttemptTimeout)
+	defer cancelAPI()
+	return Latest(apiCtx, client, apiFeed)
+}
+
 func latestMirrorPackage(ctx context.Context, client *http.Client, feed, goos, goarch string, pkg Package) (Release, error) {
+	base, err := url.Parse(feed)
+	if err != nil || base.Scheme != "https" || base.Host == "" {
+		return Release{}, errors.New("update: the mirror feed is not an https address")
+	}
+	return latestMirrorPackageAt(ctx, client, feed, goos, goarch, pkg, func(tag, name string) string {
+		return base.ResolveReference(&url.URL{Path: "releases/" + tag + "/" + name}).String()
+	})
+}
+
+func latestMirrorPackageAt(ctx context.Context, client *http.Client, feed, goos, goarch string, pkg Package, assetURL func(tag, name string) string) (Release, error) {
 	if client == nil {
 		client = netclient.Client(15 * time.Second)
 	}
@@ -691,8 +719,7 @@ func latestMirrorPackage(ctx context.Context, client *http.Client, feed, goos, g
 		if pkg == PackageDeb {
 			name = "motty_" + body.Version + "_" + goarch + ".deb"
 		}
-		pinned := base.ResolveReference(&url.URL{Path: "releases/" + body.Tag + "/" + name})
-		release.Asset = Asset{Name: name, URL: pinned.String(), SHA256: file.SHA256, Size: file.Size, Signature: validSignature(file.Signature)}
+		release.Asset = Asset{Name: name, URL: assetURL(body.Tag, name), SHA256: file.SHA256, Size: file.Size, Signature: validSignature(file.Signature)}
 		break
 	}
 	return release, nil
