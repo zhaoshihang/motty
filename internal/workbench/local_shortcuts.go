@@ -147,7 +147,7 @@ func (state *State) editLocalShortcut(originalName string) {
 					paths = append(paths, choice.Path)
 				}
 			}
-			ui.SelectID(c, id, &program, paths, state.localShortcutShellLabel).Label(m.LocalShortcuts.Shell).
+			ui.Select(c, &program, paths, state.localShortcutShellLabel, ui.WithID(id)).Label(m.LocalShortcuts.Shell).
 				Placeholder(state.localShortcutShellLabel(program)).FillWidth().Disabled(len(paths) == 0)
 		}},
 	)

@@ -21,7 +21,6 @@ type CompletionMessages struct {
 	AcceptHintAction      string
 	AcceptHintBadge       string
 	AcceptHintRow         string
-	AcceptHintDescription string
 	AcceptHintCustom      string
 	AcceptHintTurnOff     string
 	Group                 string
@@ -30,6 +29,7 @@ type CompletionMessages struct {
 	CatalogLoading        string
 	CatalogOff            string
 	Check                 string
+	CheckDirect           string
 	Updating              string
 	UpToDate              string
 	UpdatedFmt            string

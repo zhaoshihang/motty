@@ -15,6 +15,7 @@ import (
 	"github.com/creack/pty"
 	"golang.org/x/crypto/ssh"
 	"motty/internal/localshell"
+	"motty/internal/shellkind"
 	"motty/internal/term"
 )
 
@@ -141,12 +142,26 @@ func TestIntegrationRealSSHPTYTracksCD(t *testing.T) {
 // first-prompt-erase tests. Several shells can run over it one after another.
 func integrationPTYServer(t *testing.T, name, program string) *harness {
 	t.Helper()
+	return integrationPTYServerWithProfile(t, name, program, "")
+}
+
+// integrationPTYServerWithProfile is integrationPTYServer with profile text
+// appended to the shell's login startup file, for a test that needs shell state
+// such as an alias at startup.
+func integrationPTYServerWithProfile(t *testing.T, name, program, profile string) *harness {
+	t.Helper()
 	home := t.TempDir()
 	// A .zshrc keeps zsh-newuser-install quiet: with an empty home it comes up
 	// before the first prompt and consumes the first character of the lines
 	// the test types ahead, which would mangle them.
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("# test\n"), 0600); err != nil {
-		t.Fatal(err)
+	startup, content := ".bash_profile", profile
+	if name == "zsh" {
+		startup, content = ".zshrc", "# test\n"+profile
+	}
+	if content != "" {
+		if err := os.WriteFile(filepath.Join(home, startup), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	server := startServer(t, func(server *testServer) {
 		server.password = "secret"
@@ -368,6 +383,85 @@ func TestIntegrationFirstPromptEraseSurvivesVenvSnapshotRestore(t *testing.T) {
 	}
 }
 
+// TestIntegrationFirstPromptSurvivesResizeBeforeRedraw verifies issue #1642 end
+// to end on real Bash and Zsh PTYs: when the login shell prints its initial
+// prompt, the activation line's echo is hidden up to IntegrationReadyMarker,
+// and the terminal resizes before typing at the first integrated prompt, the
+// echoed input must not wipe the prompt off the row.
+func TestIntegrationFirstPromptSurvivesResizeBeforeRedraw(t *testing.T) {
+	for _, name := range []string{"bash", "zsh"} {
+		t.Run(name, func(t *testing.T) {
+			program, err := exec.LookPath(name)
+			if err != nil {
+				t.Skipf("%s unavailable: %v", name, err)
+			}
+			h := integrationPTYServer(t, name, program)
+			w := openShellWith(t, h, ShellConfig{Cols: 80, Rows: 24})
+			screen := term.New(80, 24, 100)
+			const token = "first-prompt-resize"
+			screen.SetPromptToken(token)
+
+			// Wait for the pre-injection login prompt so the screen cursor stands
+			// past column zero, matching a newly opened SSH terminal.
+			consumed := 0
+			w.until("initial login prompt", func(out string) bool {
+				screen.Write([]byte(out[consumed:]))
+				consumed = len(out)
+				return screen.Cursor().X > 0
+			})
+
+			path, _ := h.conn.ProbeShell(context.Background())
+			line, err := h.conn.UploadIntegration(context.Background(), path, token, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			suppressFrom := consumed
+			marker := string(IntegrationReadyMarker(token))
+			ready := 0
+			screen.SetPromptReady(func() { ready++ })
+			w.shell.Write([]byte(line))
+			fedAfterMarker := 0
+			w.until("first integrated prompt", func(out string) bool {
+				idx := strings.Index(out[suppressFrom:], marker)
+				if idx < 0 {
+					return false
+				}
+				after := out[suppressFrom+idx+len(marker):]
+				if len(after) > fedAfterMarker {
+					screen.Write([]byte(after[fedAfterMarker:]))
+					fedAfterMarker = len(after)
+				}
+				consumed = len(out)
+				return ready > 0
+			})
+
+			promptRow := screen.Cursor().Y
+			promptText := strings.TrimRight(screen.RowText(promptRow), " ")
+			if promptText == "" {
+				t.Fatalf("expected non-empty prompt before resize, got row %q", screen.RowText(promptRow))
+			}
+
+			// Resize the terminal screen before the shell redraws, then type "docker".
+			screen.Resize(60, 24)
+			w.shell.Write([]byte("docker"))
+			w.until("echoed docker", func(out string) bool {
+				if len(out) > consumed {
+					screen.Write([]byte(out[consumed:]))
+					consumed = len(out)
+				}
+				return strings.Contains(screen.RowText(screen.Cursor().Y), "docker")
+			})
+			gotRow := screen.RowText(screen.Cursor().Y)
+			if !strings.HasPrefix(gotRow, promptText) {
+				t.Fatalf("typing after resize wiped the prompt: got row %q, want prefix %q", gotRow, promptText)
+			}
+
+			w.shell.Write([]byte("\x15exit\r"))
+			w.waitDone()
+		})
+	}
+}
+
 func TestIntegrationReportsRealShellDirectoriesWithoutChangingProfiles(t *testing.T) {
 	for _, name := range []string{"bash", "zsh"} {
 		t.Run(name, func(t *testing.T) {
@@ -391,6 +485,9 @@ func TestIntegrationReportsRealShellDirectoriesWithoutChangingProfiles(t *testin
 				file = ".zshrc"
 				profile += "PS1='user-prompt> '; precmd() { printf 'user-hook\\n'; }\n"
 			}
+			// The startup's own cleanup of its private directory must not run a
+			// user alias for rm; the alias only prints a marker (issue #1814).
+			profile += "alias rm='printf \"rm-alias-fired\\n\"'\n"
 			profilePath := filepath.Join(home, file)
 			if err := os.WriteFile(profilePath, []byte(profile), 0600); err != nil {
 				t.Fatal(err)
@@ -493,6 +590,9 @@ func TestIntegrationReportsRealShellDirectoriesWithoutChangingProfiles(t *testin
 			}
 			if data, err := os.ReadFile(profilePath); err != nil || string(data) != profile {
 				t.Fatalf("profile changed: %q, %v", data, err)
+			}
+			if strings.Contains(output, "rm-alias-fired") {
+				t.Fatalf("the startup cleanup ran the user's rm alias: %q", output)
 			}
 			if files, err := os.ReadDir(runtimeDir); err != nil || len(files) != 0 {
 				t.Fatalf("session files leaked: %v, %v", files, err)
@@ -982,5 +1082,63 @@ func TestIntegrationReadonlyPromptCommandStillReportsFolders(t *testing.T) {
 	}
 	if strings.Contains(output, "readonly variable") {
 		t.Fatalf("the integration assigned to the readonly PROMPT_COMMAND: %q", output)
+	}
+}
+
+// A server whose login shell is nushell must be probed as Nushell and refused
+// by UploadIntegration rather than receiving bash/zsh integration syntax.
+func TestProbeShellRealNushell(t *testing.T) {
+	program, err := exec.LookPath("nu")
+	if err != nil {
+		t.Skip("nu unavailable")
+	}
+	home := t.TempDir()
+	server := startServer(t, func(server *testServer) {
+		server.password, server.shell = "secret", echoShell
+		server.version = "SSH-2.0-OpenSSH_9.6"
+		server.command = func(command string, channel ssh.Channel) {
+			defer channel.Close()
+			cmd := exec.Command(program, "-c", command)
+			cmd.Env = append(os.Environ(), "HOME="+home, "SHELL=/bin/bash")
+			cmd.Stdout = channel
+			cmd.Stderr = channel
+			status := uint32(0)
+			if err := cmd.Run(); err != nil {
+				status = 1
+			}
+			_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+		}
+	})
+	h := connect(t, server)
+	w := openShellWith(t, h, ShellConfig{Cols: 80, Rows: 24})
+	w.until("welcome", func(output string) bool { return strings.Contains(output, "welcome") })
+	path, kind := h.conn.ProbeShell(context.Background())
+	if kind != shellkind.Nushell {
+		t.Fatalf("ProbeShell = (%q, %v), want kind %v", path, kind, shellkind.Nushell)
+	}
+	if _, err := h.conn.UploadIntegration(context.Background(), path, "nu-token", ""); err == nil {
+		t.Fatalf("UploadIntegration(%q) succeeded, want refusal for nushell", path)
+	}
+}
+
+// The integration activation line deletes its private directory from inside the
+// user's running shell, where an rm alias or function stands in for the real
+// command and leaves the directory behind (issue #1814).
+func TestIntegrationActivationBypassesUserRmAliases(t *testing.T) {
+	for _, name := range []string{"bash", "zsh"} {
+		t.Run(name, func(t *testing.T) {
+			program, err := exec.LookPath(name)
+			if err != nil {
+				t.Skipf("%s unavailable", name)
+			}
+			const marker = "rm-alias-fired"
+			h := integrationPTYServerWithProfile(t, name, program, "alias rm='printf \""+marker+"\\n\"'\n")
+			s := startIntegratedShell(t, h, "alias-token", "")
+			if strings.Contains(s.output, marker) {
+				t.Fatalf("the activation line ran the user's rm alias: %q", s.output)
+			}
+			s.w.shell.Write([]byte("exit\r"))
+			s.w.waitDone()
+		})
 	}
 }

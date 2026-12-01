@@ -84,7 +84,7 @@ func (state *State) SplitPane(target, session uint32, axis layoutcore.Axis, plac
 		return err
 	}
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.syncMonitorTarget()
 	return nil
 }
@@ -106,7 +106,7 @@ func (state *State) MovePane(session, target uint32, axis layoutcore.Axis, ratio
 		return err
 	}
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.syncMonitorTarget()
 	return nil
 }
@@ -204,6 +204,9 @@ func (state *State) restoreEmptyPaneActive() {
 // open underneath it: a prompt that waited for the dialog, then the connect
 // picker (command palette in connect mode), or nothing.
 func (state *State) restoreAfterHostDialog() {
+	if state.adoptNewProxyHost() {
+		return
+	}
 	state.modal = modalNone
 	// A prompt that arrived while the dialog was up could not open; it takes
 	// precedence over the picker, which the answer may well replace.
@@ -225,7 +228,7 @@ func (state *State) activatePane(workspaceID layoutcore.WorkspaceID, paneID layo
 		return false
 	}
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.syncMonitorTarget()
 	if previous != paneID {
 		// The candidate list belongs to the terminal that opened it.
@@ -246,11 +249,11 @@ func (state *State) activateWorkspace(id layoutcore.WorkspaceID) bool {
 	if !state.deck.ActivateWorkspace(id) {
 		return false
 	}
-	state.clearBroadcast()
+	state.clearTabBroadcast()
 	state.workspaceHeaderMenu = workspaceHeaderMenuNone
 	state.workspaceCardDrag = workspaceCardDrag{}
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.syncMonitorTarget()
 	state.closeCompletionList()
 	if state.viewport.Width > 0 && state.viewport.Height > 0 {
@@ -311,8 +314,12 @@ func (state *State) syncActiveSession() {
 		state.activeSessionID = 0
 		return
 	}
+	previous := state.activeSessionID
 	state.activeSessionID = uint32(pane.SessionID)
 	state.ensureContextSFTP()
+	if previous != state.activeSessionID {
+		state.syncMux()
+	}
 }
 
 // syncCachedWorkspacePane keeps the tab strip's workspace snapshots aligned
@@ -336,9 +343,51 @@ func (state *State) ensureContextSFTP() {
 	if !ok || !context.Open || context.Kind != layoutcore.ContextSFTP {
 		return
 	}
-	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok && session.files == nil {
-		state.openSFTP(session) // a session that is not connected is left alone
+	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok {
+		if view := session.files; view == nil || !view.local && view.worker == nil {
+			state.openSFTP(session) // a session that is not connected is left alone
+		}
 	}
+}
+
+// refreshReturnedLocalFiles reads the folder of a local files panel again as
+// the workspace comes back from another page. Nothing watches that folder, so
+// what changed on disk while the panel was hidden shows up here once, on the
+// way back, the way the remote side reads its folder again when it reattaches
+// its worker. It must not run from syncActiveSession: that runs on every paint.
+func (state *State) refreshReturnedLocalFiles() {
+	context, ok := state.deck.Context(state.deck.ActiveWorkspace())
+	if !ok || !context.Open || context.Kind != layoutcore.ContextSFTP {
+		return
+	}
+	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok && session.files != nil && session.files.local {
+		_ = state.refreshLocalDirectory(session.files)
+	}
+}
+
+// ensureSessionContextSFTP opens the file list for session when its workspace
+// has the files panel open. This allows background tabs with an open file panel
+// to load SFTP in the background upon connection instead of waiting for tab activation.
+func (state *State) ensureSessionContextSFTP(session *Session) {
+	if session == nil {
+		return
+	}
+	if view := session.files; view != nil && (view.local || view.worker != nil) {
+		return
+	}
+	if session.ID == state.activeSessionID {
+		state.ensureContextSFTP()
+		return
+	}
+	workspaceID, _, ok := state.deck.PaneForSession(layoutcore.SessionID(session.ID))
+	if !ok {
+		return
+	}
+	context, ok := state.deck.Context(workspaceID)
+	if !ok || !context.Open || context.Kind != layoutcore.ContextSFTP {
+		return
+	}
+	state.openSFTP(session)
 }
 
 func (state *State) activeWorkspaceLayout() (layoutcore.WorkspaceID, *layoutcore.Layout) {

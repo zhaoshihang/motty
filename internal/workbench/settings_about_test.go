@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"net/http"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -111,7 +112,7 @@ func TestAboutShowsBuildAndUpdates(t *testing.T) {
 
 func TestCustomUpdateAddressCanBeTypedSavedAndReopened(t *testing.T) {
 	options := testOptions(t)
-	options.CheckUpdate = func() (update.Release, error) { return update.Release{}, update.ErrNoRelease }
+	options.CheckUpdate = func(*http.Client) (update.Release, error) { return update.Release{}, update.ErrNoRelease }
 	state := newTestState(t, options)
 	state.Click(hitSettings)
 	state.selectSettingsCategory(settingsAbout)

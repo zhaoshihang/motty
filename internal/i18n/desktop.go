@@ -26,8 +26,11 @@ type DesktopMessages struct {
 	ViaSSHRouted              string
 	ShareClipboard            string
 	HideBars                  string
+	CaptureKeyboard           string
 	ConsoleSession            string
 	RemoteAudio               string
+	Microphone                string
+	AllMonitors               string
 	StandardSecurity          string
 	StandardSecurityNote      string
 	LegacyTLS                 string
@@ -38,6 +41,17 @@ type DesktopMessages struct {
 	ColorDepthField           string
 	ColorDepthFmt             string
 	ColorDepthDefaultFmt      string
+	Resolution                string
+	ResolutionField           string
+	ResolutionAuto            string
+	ResolutionCustom          string
+	ResolutionApply           string
+	ResolutionCustomField     string
+	ErrResolution             string
+	RemoteScaleField          string
+	RemoteScaleStandard       string
+	RemoteScaleDefaultFmt     string
+	RemoteScaleDisplay        string
 	EncodingPreferenceField   string
 	EncodingAuto              string
 	EncodingZRLE              string
@@ -53,12 +67,19 @@ type DesktopMessages struct {
 	VNCPlaintext              string
 	TipCapture                string
 	TipRelease                string
+	AIControlling             string
+	AIStop                    string
 	Fit                       string
 	Actual                    string
 	Fullscreen                string
 	ExitFullscreen            string
 	FullscreenBarPin          string
 	FullscreenBarAutoHide     string
+	FullscreenBarDock         string
+	FullscreenBarDockTop      string
+	FullscreenBarDockBottom   string
+	FullscreenBarDockLeft     string
+	FullscreenBarDockRight    string
 	FullscreenUnavailable     string
 	FullscreenFailedFmt       string
 	ShowLatency               string

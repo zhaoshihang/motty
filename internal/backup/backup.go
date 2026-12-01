@@ -128,7 +128,11 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 
 // Seal encrypts the document under the password.
 func Seal(document Document, password string) ([]byte, error) {
-	return seal(format, document, password)
+	plain, err := json.Marshal(document)
+	if err != nil {
+		return nil, err
+	}
+	return SealEnvelope(format, version, plain, password)
 }
 
 // Settings snapshots have their own authenticated format so that a full-profile
@@ -138,21 +142,25 @@ const settingsFormat = "motty-settings-backup"
 type Settings map[string]json.RawMessage
 
 func SealSettings(settings Settings, password string) ([]byte, error) {
-	return seal(settingsFormat, settings, password)
-}
-
-func seal(name string, document any, password string) ([]byte, error) {
-	if len(password) < MinPasswordLength {
-		return nil, ErrWeakPassword
-	}
-	plain, err := json.Marshal(document)
+	plain, err := json.Marshal(settings)
 	if err != nil {
 		return nil, err
+	}
+	return SealEnvelope(settingsFormat, version, plain, password)
+}
+
+// SealEnvelope encrypts plain under password inside an authenticated envelope
+// carrying format and version. Every sealed file of this program is held to
+// MinPasswordLength, whichever of them it is: the envelope is only as strong
+// as the password.
+func SealEnvelope(format string, version int, plain []byte, password string) ([]byte, error) {
+	if len(password) < MinPasswordLength {
+		return nil, ErrWeakPassword
 	}
 	if len(plain) > MaxSize {
 		return nil, ErrTooLarge
 	}
-	file := envelope{Format: name, Version: version, KDF: defaultKDF}
+	file := envelope{Format: format, Version: version, KDF: defaultKDF}
 	file.KDF.Salt = make([]byte, saltSize)
 	if _, err := rand.Read(file.KDF.Salt); err != nil {
 		return nil, err
@@ -172,50 +180,56 @@ func seal(name string, document any, password string) ([]byte, error) {
 // Open decrypts a backup. A file that is not a backup, or is one of another
 // version, is told apart from a wrong password.
 func Open(data []byte, password string) (Document, error) {
-	var document Document
-	if err := openEnvelope(format, data, password, &document); err != nil {
+	plain, err := OpenEnvelope(format, version, data, password)
+	if err != nil {
 		return Document{}, err
+	}
+	var document Document
+	if err := json.Unmarshal(plain, &document); err != nil {
+		return Document{}, ErrNotBackup
 	}
 	return document, nil
 }
 
 func OpenSettings(data []byte, password string) (Settings, error) {
-	var settings Settings
-	err := openEnvelope(settingsFormat, data, password, &settings)
-	if err == nil && settings == nil {
-		err = ErrNotBackup
+	plain, err := OpenEnvelope(settingsFormat, version, data, password)
+	if err != nil {
+		return nil, err
 	}
-	return settings, err
+	var settings Settings
+	if err := json.Unmarshal(plain, &settings); err != nil || settings == nil {
+		return nil, ErrNotBackup
+	}
+	return settings, nil
 }
 
-func openEnvelope(name string, data []byte, password string, document any) error {
+// OpenEnvelope decrypts an envelope produced by SealEnvelope, verifying format
+// and maxVersion before deriving the key.
+func OpenEnvelope(format string, maxVersion int, data []byte, password string) ([]byte, error) {
 	if len(data) > MaxSize+1<<16 {
-		return ErrTooLarge
+		return nil, ErrTooLarge
 	}
 	var file envelope
-	if err := json.Unmarshal(data, &file); err != nil || file.Format != name {
-		return ErrNotBackup
+	if err := json.Unmarshal(data, &file); err != nil || file.Format != format || file.Version < 1 {
+		return nil, ErrNotBackup
 	}
-	if file.Version > version {
-		return ErrTooNew
+	if file.Version > maxVersion {
+		return nil, ErrTooNew
 	}
 	params := file.KDF
 	// Costs read from a file are bounded, so a crafted file cannot ask for hours
 	// or gigabytes of work.
 	if params.Name != "argon2id" || params.Time == 0 || params.Time > 16 || params.MemoryKiB < 8 ||
 		params.MemoryKiB > 1<<20 || params.Threads == 0 || params.Threads > 16 || len(params.Salt) < 8 {
-		return ErrNotBackup
+		return nil, ErrNotBackup
 	}
 	gcm, err := newGCM(params.key(password))
 	if err != nil || len(file.Nonce) != gcm.NonceSize() {
-		return ErrNotBackup
+		return nil, ErrNotBackup
 	}
 	plain, err := gcm.Open(nil, file.Nonce, file.Data, file.additional())
 	if err != nil {
-		return ErrWrongPassword
+		return nil, ErrWrongPassword
 	}
-	if err := json.Unmarshal(plain, document); err != nil {
-		return ErrNotBackup
-	}
-	return nil
+	return plain, nil
 }

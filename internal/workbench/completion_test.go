@@ -424,6 +424,7 @@ func TestCompletionShortcutOpensUnderOff(t *testing.T) {
 // opens for it when there is no inline suggestion to show it.
 func TestCompletionAutoListLeavesAUniqueMatchToTheGhost(t *testing.T) {
 	w := newCompletionWorld(t)
+	seedGhost(w, "git status")
 	w.type_("git statu")
 	for index := 0; index < 10; index++ {
 		w.state.Wake()
@@ -511,38 +512,55 @@ func TestCompletionNeedsAConfirmedPrompt(t *testing.T) {
 	}
 }
 
-func TestCompletionGhostUsesTheCatalogOnlyWhenUnique(t *testing.T) {
+// The public catalog is the list's to offer: a hint taken with one key must not
+// guess (#320). What the user typed or configured is the ghost's only source.
+func TestCompletionGhostNeverUsesTheCatalog(t *testing.T) {
 	w := newCompletionWorld(t)
 	w.type_("git statu")
-	rest, ok := w.state.commandGhost(w.session)
-	if !ok || rest != "s" {
-		t.Fatalf("ghost %q ok=%v", rest, ok)
+	if rest, ok := w.state.commandGhost(w.session); ok {
+		t.Fatalf("the catalog drew a ghost %q", rest)
+	}
+	w.state.openCompletions()
+	if !w.state.completion.list.active || w.state.completion.list.candidates[0].Insert != "s" {
+		t.Fatalf("the list lost the catalog: %+v", w.state.completion.list.candidates)
+	}
+}
+
+func TestCompletionGhostFollowsHistoryThenQuickCommands(t *testing.T) {
+	w := newCompletionWorld(t)
+	w.state.snippets.list = []snippet{{Name: "status", Command: "git status --short"}}
+	w.type_("git statu")
+	if rest, ok := w.state.commandGhost(w.session); !ok || rest != "s --short" {
+		t.Fatalf("quick command ghost %q ok=%v", rest, ok)
+	}
+	seedGhost(w, "git status -sb")
+	if rest, ok := w.state.commandGhost(w.session); !ok || rest != "s -sb" {
+		t.Fatalf("history did not outrank the quick command: %q ok=%v", rest, ok)
 	}
 	w.session.host.NoHistory = true
 	if _, ok := w.state.commandGhost(w.session); ok {
 		t.Fatal("NoHistory still offered a ghost")
 	}
-	other := newCompletionWorld(t)
-	other.type_("git chec")
-	if _, ok := other.state.commandGhost(other.session); ok {
-		t.Fatal("an ambiguous prefix offered a ghost")
-	}
 }
 
 // docker compose is a CLI plugin, so the catalog imports it as its own
-// docker-compose root; it must still be reachable below docker, including the
-// ghost that is the only offer in inline mode (#857).
+// docker-compose root; it must still be reachable below docker in the list (#857).
 func TestCompletionReachesPluginSubcommands(t *testing.T) {
 	w := newCompletionWorld(t)
 	w.type_("docker comp")
-	rest, ok := w.state.commandGhost(w.session)
-	if !ok || rest != "ose" {
-		t.Fatalf("ghost %q ok=%v", rest, ok)
+	w.state.openCompletions()
+	list := &w.state.completion.list
+	found := false
+	for _, candidate := range list.candidates {
+		found = found || candidate.Insert == "ose"
 	}
+	if !found {
+		t.Fatalf("docker comp = %+v", list.candidates)
+	}
+	w.state.closeCompletionList()
 
 	w.type_("ose up --de")
 	w.state.openCompletions()
-	list := &w.state.completion.list
 	if !list.active {
 		t.Fatal("no list for docker compose up")
 	}
@@ -787,5 +805,57 @@ func TestAnUntypableQuickCommandIsNotListed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// When the shell itself draws a grey line prediction after the cursor (fish,
+// zsh-autosuggestions, PSReadLine), the inline ghost stays out of its way,
+// while the completion list still opens and accepts candidates (#1562).
+func TestTheListOpensAndAcceptsBesideAShellPrediction(t *testing.T) {
+	w := newCompletionWorld(t)
+	w.state.history.inlineOff = true // automatic-list mode
+	w.shell.onWrite = func(p []byte) {
+		s := string(p)
+		w.shell.say(strings.ReplaceAll(s, "\r", "\r\n"))
+		if strings.HasSuffix(s, "s") {
+			w.shell.say("\x1b[90mtatus\x1b[0m\x1b[5D")
+		} else if strings.HasSuffix(s, "tage") {
+			w.shell.say("\x1b[90m --all\x1b[0m\x1b[6D")
+		}
+	}
+	w.type_("git s")
+	waitCompletionList(t, w)
+	if !w.state.completion.list.auto || w.state.completion.list.candidates[0].Text != "stage" {
+		t.Fatalf("list auto=%v candidates=%v", w.state.completion.list.auto, w.state.completion.list.candidates)
+	}
+	if rest, ok := w.state.commandGhost(w.session); ok {
+		t.Fatalf("the inline ghost offered %q beside the shell's own prediction", rest)
+	}
+	before := w.shell.typed()
+	w.state.Click(hitCompletionList.At(0))
+	if got := w.shell.typed(); got != before+"tage" {
+		t.Fatalf("typed %q, want %q", got, before+"tage")
+	}
+	w.state.Wake()
+	if w.session.term.suggestionPending != nil {
+		t.Fatal("suggestionPending was not reconciled beside the shell's prediction")
+	}
+
+	// Also verify explicit open and automatic list in a nested shell without OSC 133.
+	w2 := newCompletionWorld(t)
+	w2.state.history.inlineOff = true
+	w2.enterNestedShell("root@host:~# ")
+	w2.shell.onWrite = func(p []byte) {
+		s := string(p)
+		w2.shell.say(strings.ReplaceAll(s, "\r", "\r\n"))
+		if strings.HasSuffix(s, "s") {
+			w2.shell.say("\x1b[90mtatus\x1b[0m\x1b[5D")
+		}
+	}
+	w2.type_("git s")
+	waitCompletionList(t, w2)
+	w2.state.openCompletions()
+	if !w2.state.completion.list.active {
+		t.Fatal("explicit open failed in a nested shell with shell prediction")
 	}
 }

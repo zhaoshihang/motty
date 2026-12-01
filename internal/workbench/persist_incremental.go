@@ -292,29 +292,32 @@ const kindHost = "host"
 // and a visited map per call, three hundred times per save on a large catalog.
 func sameSavedHost(left, right savedHost) bool {
 	return left.Color == right.Color && left.ID == right.ID && left.Label == right.Label &&
-		left.Group == right.Group && slices.Equal(left.Tags, right.Tags) && left.Icon == right.Icon &&
+		left.Group == right.Group && slices.Equal(left.Tags, right.Tags) && left.Notes == right.Notes && left.Icon == right.Icon &&
 		left.Address == right.Address && left.User == right.User && left.Port == right.Port &&
-		left.System == right.System &&
+		left.System == right.System && left.ProbesAnswered == right.ProbesAnswered &&
 		left.Protocol == right.Protocol && left.Encoding == right.Encoding &&
+		left.WSLDirectory == right.WSLDirectory && left.WSLNoGUI == right.WSLNoGUI &&
 		left.Terminal == right.Terminal &&
-		left.Line == right.Line && left.Flow == right.Flow &&
+		left.Line == right.Line && left.Flow == right.Flow && left.Backspace == right.Backspace &&
 		sameSavedProxy(left.Proxy, right.Proxy) &&
 		left.ProxyProfile == right.ProxyProfile && left.ProxyBypass == right.ProxyBypass &&
 		left.Algorithms == right.Algorithms && left.AlgorithmList == right.AlgorithmList &&
 		left.Authentication == right.Authentication && left.Identity == right.Identity && left.Credential == right.Credential &&
 		left.SSHOptions.Equal(right.SSHOptions) && left.IdentitiesOnly == right.IdentitiesOnly &&
 		left.ForwardX11 == right.ForwardX11 && left.AgentForward == right.AgentForward &&
-		left.InteractiveOnly == right.InteractiveOnly &&
+		left.InteractiveOnly == right.InteractiveOnly && left.DeviceConsole == right.DeviceConsole &&
 		left.NoHistory == right.NoHistory && left.LoginCommand == right.LoginCommand &&
 		left.LoginCommandPolicy == right.LoginCommandPolicy && left.Transfer == right.Transfer &&
 		left.IdleKeepAliveSeconds == right.IdleKeepAliveSeconds && left.IdleInput == right.IdleInput &&
 		left.IdleInputCustom == right.IdleInputCustom &&
 		slices.Equal(left.RemoteLogPaths, right.RemoteLogPaths) &&
 		left.ViaSSH == right.ViaSSH && left.Clipboard == right.Clipboard && left.Console == right.Console &&
-		left.NoAudio == right.NoAudio &&
+		left.NoAudio == right.NoAudio && left.Microphone == right.Microphone && left.AllMonitors == right.AllMonitors &&
 		left.StandardSecurity == right.StandardSecurity && left.LegacyTLS == right.LegacyTLS &&
 		left.Chromeless == right.Chromeless &&
 		left.ColorDepth == right.ColorDepth && left.DesktopEncoding == right.DesktopEncoding &&
+		left.DesktopWidth == right.DesktopWidth && left.DesktopHeight == right.DesktopHeight &&
+		left.DesktopScale == right.DesktopScale &&
 		sameSavedEffects(left.Effects, right.Effects)
 }
 

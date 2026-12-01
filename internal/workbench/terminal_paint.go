@@ -119,11 +119,21 @@ func (state *State) activeTerminalTools(session *Session, toolList *[maxBarTools
 	}
 	tools = append(tools, barTool{id: hitTerminalRecord, icon: recordIcon, hint: recordHint, disabled: session.term.shell == nil, style: recordStyle})
 	tools = append(tools, barTool{id: hitTerminalSaveOutput, icon: iconSave, hint: state.messages.Tools.MenuSaveOutput, style: iconButtonQuiet})
+	tools = append(tools, barTool{
+		id:       hitTerminalEncoding,
+		icon:     iconGlobe,
+		hint:     state.encodingToolHint(session),
+		disabled: !state.sessionSupportsEncoding(session),
+		style:    iconButtonQuiet,
+	})
 	if hint, style, offered := state.remoteStatsToggle(session); offered {
 		tools = append(tools, barTool{id: hitRemoteStats, icon: iconGauge, hint: hint, style: style})
 	}
 	tools = append(tools, barTool{id: hitProcessToolsOpen, icon: iconProcess, hint: state.messages.Tools.RemoteMenu, disabled: !state.remoteToolsOffered(session), style: iconButtonQuiet})
 	if tool, ok := state.serverLogsRailTool(session, true); ok {
+		tools = append(tools, tool)
+	}
+	if tool, ok := state.muxRailTool(session); ok {
 		tools = append(tools, tool)
 	}
 	inSplit := state.paneInSplit(session.ID)
@@ -136,9 +146,10 @@ func (state *State) activeTerminalTools(session *Session, toolList *[maxBarTools
 	tools = append(tools, barTool{id: hitTerminalSnippets, icon: iconSnippets, hint: state.messages.Tools.SnippetTip, disabled: session.term.shell == nil, style: iconButtonQuiet})
 	tools = append(tools, barTool{id: hitPaneSplitVertical, icon: iconRows2, hint: state.messages.PaneSplitVertical, disabled: verticalDisabled, style: iconButtonQuiet, groupEnd: !inSplit})
 	tools = append(tools, barTool{id: hitPaneSplitHorizontal, icon: iconColumns2, hint: state.messages.PaneSplitHorizontal, disabled: horizontalDisabled, style: iconButtonQuiet})
-	if inSplit && !managed {
-		hint, style := state.messages.Tools.BroadcastStart, iconButtonQuiet
-		enabled := workspaceCanBroadcast(state.workspaceConnectionState(state.deck.ActiveWorkspace()))
+	if !managed {
+		hint, style := state.messages.Tools.BroadcastTip, iconButtonQuiet
+		tabReady, allReady := state.broadcastAvailable()
+		enabled := tabReady || allReady
 		if state.broadcasting(session.ID) {
 			hint, style = state.messages.Tools.BroadcastStop, iconButtonActive
 			enabled = true
@@ -342,7 +353,7 @@ func (state *State) scrollTerminalToolbar(session *Session, event gfx.ScrollEven
 	t := session.term
 	viewportExtent := t.railViewport.Height
 	metrics := state.terminalToolbarMetrics()
-	delta := event.StepY(metrics.toolSize + metrics.gap)
+	delta := event.StepYIn(metrics.toolSize+metrics.gap, viewportExtent)
 	maxScroll := max(t.railContentExtent-viewportExtent, 0)
 	next := min(max(t.railScroll+delta, 0), maxScroll)
 	if next == t.railScroll {
@@ -452,7 +463,11 @@ func (state *State) paintGridWithID(canvas *gfx.Canvas, session *Session, geomet
 }
 
 func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry terminalGeometry, id gfx.ID, sensitive, focused, declareHit bool) {
-	t, pal := session.term, &state.termPal
+	t := session.term
+	look := state.termPal
+	// 仅背景图实际显示时隐藏应用底色，反显、光标及选区仍独立绘制。
+	look.hideApplicationBackground = !sensitive && state.showsBackground() && state.bg.visibility.Value > 0 && state.bg.hideApplicationBackground
+	pal := &look
 	inactive := state.paneIsInactive(session.ID)
 	t.expireSync()
 	cols, rows := t.presentedSize()
@@ -516,8 +531,14 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 		canvas.RequestFrameIn(selectionScrollInterval)
 	}
 	canvas.Clip(geometry.area)
+	t.cache.ligaturesOff = state.terminalLigaturesOff
 	t.cache.begin()
 	t.prepareLogicalLines()
+	if gutterShown {
+		// The strip numbers logical lines, so it survives a resize's rewrap;
+		// see paintGutter.
+		t.gutterNumbers, t.gutterHeads = t.screen.LogicalLineNumbers(t.gutterNumbers, t.gutterHeads)
+	}
 	if cap(t.rowIDs) < rows {
 		t.rowIDs = make([]uint64, rows)
 	} else {
@@ -536,7 +557,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 		}
 		line := t.presentedRow(row)
 		t.rowIDs[row] = line.ID
-		entry := t.cache.rowWithLogical(line, cols, column, coveredOn(covered, row == cursor.Y), pal, inactive, t.presentedLogicalLine(row), t.logicalView[row].suppressed)
+		entry := t.cache.rowWithLogical(line, cols, column, coveredOn(covered, row == cursor.Y), pal, inactive, t.presentedLogicalLine(row))
 		y := geometry.top + float32(row)*cellHeight
 		for _, span := range entry.spans {
 			from := snap(geometry.left + float32(span.from)*cellWidth)
@@ -561,7 +582,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 		if block && row == cursor.Y {
 			column = caretX
 		}
-		entry := t.cache.rowWithLogical(t.presentedRow(row), cols, column, coveredOn(covered, row == cursor.Y), pal, inactive, t.presentedLogicalLine(row), t.logicalView[row].suppressed)
+		entry := t.cache.rowWithLogical(t.presentedRow(row), cols, column, coveredOn(covered, row == cursor.Y), pal, inactive, t.presentedLogicalLine(row))
 		y := geometry.top + float32(row)*cellHeight
 		if from, to, selected := t.selection.span(t.screen.LineNumber(row), t.presentedRow(row), cols); selected {
 			left := snap(geometry.left + float32(from)*cellWidth)
@@ -667,7 +688,7 @@ func (state *State) paintGridBody(canvas *gfx.Canvas, session *Session, geometry
 
 	if declareHit {
 		canvas.HitWithOptions(id, geometry.area, t.accessibleName(state.messages.LabelTerminalFmt, session.Address), gfx.HitOptions{
-			Role: gfx.RoleTerminal, Autofocus: session.ID == state.activeSessionID,
+			Role: gfx.RoleTerminal, Cursor: t.pointerCursor(), Autofocus: session.ID == state.activeSessionID,
 		})
 	}
 	if hintShown {

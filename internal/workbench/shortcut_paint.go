@@ -17,6 +17,8 @@ func (state *State) shortcutActionLabel(action shortcutAction) string {
 		return messages.ShortcutFind
 	case shortcutCopy:
 		return messages.ShortcutCopy
+	case shortcutCut:
+		return messages.ShortcutCut
 	case shortcutPaste:
 		return messages.ShortcutPaste
 	case shortcutNewTab:
@@ -77,6 +79,10 @@ func (state *State) shortcutActionLabel(action shortcutAction) string {
 		return messages.NavSettings
 	case shortcutBroadcast:
 		return messages.Tools.BroadcastStart
+	case shortcutBroadcastAll:
+		return messages.Tools.BroadcastAllStart
+	case shortcutAppLock:
+		return messages.AppLock.Lock
 	default:
 		return ""
 	}

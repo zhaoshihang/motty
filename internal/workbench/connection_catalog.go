@@ -132,6 +132,9 @@ func (policy jumpPolicy) equal(other jumpPolicy) bool {
 
 // login is the account a connection to host signs in as.
 func (catalog *hostCatalog) login(host Host) string {
+	if host.isWSL() {
+		return host.User
+	}
 	if name := catalog.storedLogin(host); name != "" {
 		return name
 	}
@@ -474,6 +477,7 @@ func (catalog *hostCatalog) sshConfigFor(host, proxyHost Host, env connectEnv) (
 		AdditionalIdentityFiles: catalog.identityPaths(),
 		Authentication:          make(map[sshconn.Endpoint]sshconn.Authentication, 1),
 		InteractiveOnly:         host.InteractiveOnly,
+		DeviceConsole:           host.DeviceConsole,
 		Notify:                  env.Notify,
 		Proxy:                   proxy,
 	}
@@ -521,7 +525,7 @@ func (catalog *hostCatalog) sshConfigFor(host, proxyHost Host, env connectEnv) (
 func (catalog *hostCatalog) keepAliveFor(host Host) sshconn.KeepAliveConfig {
 	options := host.SSHOptions
 	if options != nil && (options.ServerAliveInterval != nil || options.ServerAliveCountMax != nil) {
-		config := sshconn.KeepAliveConfig{UseTCP: host.InteractiveOnly}
+		config := sshconn.KeepAliveConfig{UseTCP: host.interactiveOnly()}
 		if options.ServerAliveInterval != nil {
 			config.Interval = time.Duration(*options.ServerAliveInterval) * time.Second
 		} else {
@@ -542,7 +546,7 @@ func (catalog *hostCatalog) keepAliveFor(host Host) sshconn.KeepAliveConfig {
 		// dead. An interactive-only host uses the same count for its TCP
 		// keepalive.
 		count := 3
-		return sshconn.KeepAliveConfig{Interval: catalog.connectionKeepAlive, CountMax: &count, UseTCP: host.InteractiveOnly}
+		return sshconn.KeepAliveConfig{Interval: catalog.connectionKeepAlive, CountMax: &count, UseTCP: host.interactiveOnly()}
 	}
 	return sshconn.KeepAliveConfig{}
 }
@@ -594,7 +598,7 @@ func decodeHosts(saved []savedHost, known map[string]uint32, next uint32) (hosts
 	hosts = make([]Host, 0, len(saved))
 	usedIDs := make(map[string]struct{}, len(saved))
 	for _, entry := range saved {
-		if entry.Label == "" || entry.Address == "" {
+		if entry.Label == "" || entry.Address == "" && entry.Protocol != "wsl" {
 			continue
 		}
 		id, kept := known[entry.ID]
@@ -603,10 +607,11 @@ func decodeHosts(saved []savedHost, known map[string]uint32, next uint32) (hosts
 			next++
 		}
 		host := Host{
-			ID: id, CatalogID: entry.ID, Label: entry.Label, Group: strings.TrimSpace(entry.Group),
+			ID: id, CatalogID: entry.ID, Label: entry.Label, Group: strings.TrimSpace(entry.Group), Notes: restoredHostNotes(entry.Notes),
 			Address: entry.Address, User: entry.User, Port: entry.Port, System: sshconn.ParseRemoteSystem(entry.System),
+			ProbesAnswered: entry.ProbesAnswered,
 		}
-		if !host.applyTransport(entry.savedTransport) {
+		if !host.applyTransport(entry.savedTransport) || !validWSLEndpoint(host) {
 			if !kept {
 				next--
 			}
@@ -786,7 +791,19 @@ func connectionKeepAlive(saved savedState) time.Duration {
 // catalogFromSaved is the catalog a saved state describes, built the way the
 // window builds it when it starts, but with nothing to draw and no sessions.
 func catalogFromSaved(saved savedState, systemUser string, messages keyMessages) hostCatalog {
-	hosts, _ := decodeHosts(saved.Hosts, nil, 1)
+	return catalogFromSavedKeeping(saved, systemUser, messages, nil)
+}
+
+// catalogFromSavedKeeping is catalogFromSaved for a reload: a host of previous
+// keeps its run-local number, and the others are numbered after the highest.
+func catalogFromSavedKeeping(saved savedState, systemUser string, messages keyMessages, previous []Host) hostCatalog {
+	known := make(map[string]uint32, len(previous))
+	next := uint32(1)
+	for _, host := range previous {
+		known[host.CatalogID] = host.ID
+		next = max(next, host.ID+1)
+	}
+	hosts, _ := decodeHosts(saved.Hosts, known, next)
 	catalog := hostCatalog{
 		hosts:         hosts,
 		proxies:       decodeProxies(saved.Proxies, hosts),

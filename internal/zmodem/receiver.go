@@ -156,9 +156,11 @@ func cleanName(name string) string {
 }
 
 // parseFileInfo reads the subpacket that follows a ZFILE header: the name, then
-// "size mtime mode ..." with the time and the mode in octal.
+// "size mtime mode ..." with the time and the mode in octal. Each ends at a
+// null; a sender that names only the file sends two.
 func parseFileInfo(data []byte) FileInfo {
 	name, rest, _ := strings.Cut(string(data), "\x00")
+	rest, _, _ = strings.Cut(rest, "\x00")
 	info := FileInfo{Name: cleanName(name), Size: -1}
 	fields := strings.Fields(rest)
 	if len(fields) > 0 {
@@ -215,6 +217,7 @@ type Receiver struct {
 	skipBS   bool // after the other end cancelled, its backspaces
 	last     []byte
 	timeouts int
+	trace    trace
 }
 
 // NewReceiver starts a receiver. It sends nothing until the other end's first
@@ -232,6 +235,7 @@ func (r *Receiver) Progress() Progress {
 }
 
 func (r *Receiver) reply(kind byte, args [4]byte) {
+	r.trace.tx(kind, uint32(args[0])|uint32(args[1])<<8|uint32(args[2])<<16|uint32(args[3])<<24)
 	start := len(r.out)
 	r.out = appendHexHeader(r.out, kind, args)
 	r.last = append(r.last[:0], r.out[start:]...)
@@ -239,6 +243,12 @@ func (r *Receiver) reply(kind byte, args [4]byte) {
 
 func (r *Receiver) sendRINIT() {
 	r.reply(zRINIT, [4]byte{0, 0, 0, canFDX | canOVIO | canFC32})
+}
+
+// Trace is the frames exchanged most recently, and the state the receiver is in.
+func (r *Receiver) Trace() []string {
+	return append(r.trace.lines(), "state: "+r.state.String()+", position "+strconv.FormatUint(uint64(r.position), 10)+
+		", files received "+strconv.Itoa(r.files))
 }
 
 // Close releases the file being written.
@@ -280,8 +290,10 @@ func (r *Receiver) Feed(data []byte) {
 		switch r.p.step(b) {
 		case evHeader:
 			r.badRun, r.timeouts = 0, 0
+			r.trace.rx(r.p.hdr.kind, r.p.hdr.position)
 			r.header(r.p.hdr)
 		case evBadHeader:
+			r.trace.add(traceEntry{kind: traceBad, note: "header"})
 			if r.bad() {
 				r.out = appendHexHeader(r.out, zNAK, [4]byte{})
 			}
@@ -289,10 +301,12 @@ func (r *Receiver) Feed(data []byte) {
 			r.badRun, r.timeouts = 0, 0
 			r.subpacket()
 		case evBadData:
+			r.trace.add(traceEntry{kind: traceBad, note: "data"})
 			if r.bad() {
 				r.badData()
 			}
 		case evCancel:
+			r.trace.note("rx cancel", 0)
 			r.Close()
 			r.skipBS = true
 			r.fail(ErrPeerCancelled)
@@ -306,6 +320,7 @@ func (r *Receiver) Timeout() {
 		return
 	}
 	r.timeouts++
+	r.trace.add(traceEntry{kind: traceTimeout, note: "in state: " + r.state.String()})
 	if r.timeouts > maxTimeouts {
 		r.Close()
 		r.out = append(r.out, cancelSequence...)

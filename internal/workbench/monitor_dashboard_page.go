@@ -220,7 +220,7 @@ func (state *State) declareDashboardModeAndSearch(c ui.C, p *monitoring.Panel, i
 			d.searchField.Bind(&d.search)
 			d.searchBound = true
 		}
-		return ui.TextFieldID(c, hitDashboardSearch, &d.searchField, m.Search, m.Search).
+		return ui.TextField(c, &d.searchField, m.Search, m.Search, ui.WithID(hitDashboardSearch)).
 			Icon(lucideIcons[iconSearch]).Height(34).Width(width)
 	}
 	if inner < 860 {
@@ -642,7 +642,9 @@ func (state *State) declareDashboardDialog(c ui.C) {
 			state.declareDashboardOrderList(c)
 		}
 		if e.error != "" {
-			ui.Text(c, e.error).FontSize(12).Color(state.pal.danger).Height(20).LineHeight(20).Shrink(0).Ellipsis()
+			ui.TextSelectionArea(c, &e.errorSelection).Shrink(0).Children(func() {
+				ui.Text(c, e.error).FontSize(12).Color(state.pal.danger).Height(20).LineHeight(20).Shrink(0).Ellipsis()
+			})
 		} else {
 			ui.Text(c, m.PickerHint).FontSize(12).Color(state.pal.muted).Height(20).LineHeight(20).Shrink(0).Ellipsis()
 		}
@@ -685,7 +687,7 @@ func (state *State) declareDashboardPickerFilters(c ui.C, groups []dashboardPick
 			e.queryField.Bind(&e.query)
 			e.queryBound = true
 		}
-		ui.TextFieldID(c, hitDashboardHostQuery, &e.queryField, m.HostSearch, m.HostSearch).
+		ui.TextField(c, &e.queryField, m.HostSearch, m.HostSearch, ui.WithID(hitDashboardHostQuery)).
 			Icon(lucideIcons[iconSearch]).Height(34).MinWidth(80).Grow(1)
 		choices := e.groupChoices[:0]
 		for index := range e.groups {

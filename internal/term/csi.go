@@ -132,15 +132,18 @@ func (t *Terminal) csiStandard(final byte) {
 	case 'D':
 		t.pend = false
 		t.cx = max(t.cx-n, 0)
+		t.notePromptColumn()
 	case 'E':
 		t.moveVertical('B', n)
 		t.cx = 0
 	case 'F':
 		t.moveVertical('A', n)
 		t.cx = 0
+		t.notePromptColumn()
 	case 'G', '`':
 		t.pend = false
 		t.cx = min(n-1, t.cols-1)
+		t.notePromptColumn()
 	case 'a':
 		t.pend = false
 		t.cx = min(t.cx+n, t.cols-1)
@@ -300,6 +303,7 @@ func (t *Terminal) moveTo(row, col int) {
 		t.cy = min(row-1, t.rows-1)
 	}
 	t.cx = min(col-1, t.cols-1)
+	t.notePromptColumn()
 }
 
 func (t *Terminal) setMargins() {
@@ -340,9 +344,15 @@ func (t *Terminal) eraseDisplay(mode int) {
 		for _, l := range lines {
 			t.eraseLine2(l)
 		}
+		if !t.onAlt && t.screenClearedFn != nil {
+			t.screenClearedFn()
+		}
 	case 3:
 		t.clearHistory()
 		t.version++
+		if t.scrollbackClearedFn != nil {
+			t.scrollbackClearedFn()
+		}
 	}
 }
 
@@ -512,6 +522,14 @@ func (t *Terminal) softReset() {
 
 func (t *Terminal) setCursorStyle(n int) {
 	t.cursorSteady = n == 2 || n == 4 || n == 6
+	if !t.cursorFromProgram {
+		// The user's shape stands, but a program's steady/blink request still
+		// applies. Leaving cursorStyled false keeps the shape following the
+		// user's own choice.
+		t.cursor = t.defaultCursor
+		t.cursorStyled = false
+		return
+	}
 	t.cursorStyled = true
 	switch n {
 	case 3, 4:

@@ -699,7 +699,7 @@ func (state *State) declareAIModelSearchField(c ui.C) ui.Box {
 	state.bindAIInputFields()
 	cfg := &state.ai.cfg
 	m := state.messages.AISettings
-	field := ui.TextFieldID(c, hitAISetModelSearch, &cfg.modelSearchField, m.ModelSearchPH, m.ModelSearchPH).
+	field := ui.TextField(c, &cfg.modelSearchField, m.ModelSearchPH, m.ModelSearchPH, ui.WithID(hitAISetModelSearch)).
 		Icon(lucideIcons[iconSearch]).Grow(1).MinWidth(40).Height(32)
 	if cfg.modelSearch.RuneCount() > 0 {
 		field = field.Action(lucideIcons[iconClose], state.messages.SearchClear)
@@ -716,7 +716,7 @@ func (state *State) declareAIModelSearchField(c ui.C) ui.Box {
 func (state *State) declareAIModelField(c ui.C) ui.Box {
 	state.bindAIInputFields()
 	m := state.messages.AISettings
-	return ui.TextFieldID(c, hitAISetModelInput, &state.ai.cfg.modelField, m.ModelAddPH, m.ModelAddPH).
+	return ui.TextField(c, &state.ai.cfg.modelField, m.ModelAddPH, m.ModelAddPH, ui.WithID(hitAISetModelInput)).
 		Grow(1).MinWidth(40).Height(32)
 }
 
@@ -742,7 +742,7 @@ func (state *State) declareAIStepsField(c ui.C) ui.Box {
 			cfg.stepsInput.Insert(stored)
 		}
 	}
-	return ui.TextFieldID(c, hitAISetStepsValue, &cfg.stepsField, state.messages.AISettings.MaxSteps, "").
+	return ui.TextField(c, &cfg.stepsField, state.messages.AISettings.MaxSteps, "", ui.WithID(hitAISetStepsValue)).
 		Size(aiStepsValueWidth, 32)
 }
 
@@ -775,6 +775,11 @@ func (state *State) paintAIBehaviour(page *settingsPage) {
 		text := settings.maxTextBytes >> 20
 		settingsChoiceRow(page, m.AttachmentTextLimit, m.AttachmentTextLimitDesc, &text, aiTextLimitChoices[:], aiTextLimitLabel,
 			func() { state.aiPut("ai.attachment_text_mib", strconv.Itoa(text)) }, nil)
+		// The send key is a plain select over the two keys: it changes how the
+		// message box reads Enter, not what the assistant does.
+		sendKey := settings.sendKey
+		settingsSelectRow(page, m.SendKey, "", &sendKey, settingsAISendKeyChoices[:], state.settingsAISendKeyLabel, nil,
+			func() { state.aiPut("ai.send_key", sendKey.String()) })
 		page.aiFrameFor(hitAISetRedact, settingsRowHeight, m.Redact, m.RedactDesc, pal.muted, func() { page.switchSlot(hitAISetRedact, settings.redact, false, m.Redact) })
 		page.aiFrameFor(hitAISetHistory, settingsRowHeight, m.History, m.HistoryDesc, pal.muted, func() { page.switchSlot(hitAISetHistory, settings.keepHistory, false, m.History) })
 		page.aiFrame(settingsRowHeight, m.ClearHistory, description, color, func() {

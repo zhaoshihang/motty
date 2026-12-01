@@ -17,6 +17,7 @@ import (
 
 // Group is the windows of a process.
 type Group struct {
+	protection       *applicationProtection
 	mu               sync.Mutex
 	members          []*State
 	completionStores map[string]*completion.CatalogStore
@@ -143,13 +144,37 @@ func (group *Group) assistantChoicesChanged(origin *State) {
 	}
 }
 
-// sessionCount is how many sessions are open in all the windows.
-func (group *Group) sessionCount() int {
+// liveSessionCount is how many sessions in all the windows still hold a
+// connection a restart would end. A tab whose connection already ended is not
+// one: it is restored after the restart and has nothing left to disconnect.
+func (group *Group) liveSessionCount() int {
 	group.mu.Lock()
 	defer group.mu.Unlock()
 	count := 0
 	for _, member := range group.members {
-		count += len(member.sessions)
+		count += member.liveSessionCount()
+	}
+	return count
+}
+
+// liveSessionCount is how many of this window's sessions a restart would end:
+// one that is connecting or connected, or one whose shell ended but whose file
+// panel still uses the connection. An ended connection leaves only a tab to
+// restore, so it is not counted.
+func (state *State) liveSessionCount() int {
+	count := 0
+	for index := range state.sessions {
+		session := &state.sessions[index]
+		switch workspaceSessionState(session) {
+		case workspacePanePending, workspacePaneConnected:
+			count++
+		case workspacePaneSettled:
+			// The shell ended, but a file panel may still be transferring over
+			// the same connection; a restart ends that work too.
+			if session.keptAfterShell {
+				count++
+			}
+		}
 	}
 	return count
 }
@@ -342,9 +367,7 @@ func (state *State) detachWorkspace(id layoutcore.WorkspaceID) (*tabPayload, boo
 		if files := session.files; files != nil && files.dedicated != nil && state.modalSession == files.dedicated.session.ID {
 			state.closeModal()
 		}
-		if state.broadcast == id {
-			state.broadcast = 0
-		}
+		state.clearWorkspaceBroadcast(id)
 	}
 	if state.sessionLogs.queue != nil {
 		fence := state.sessionLogs.queue.Fence()
@@ -367,7 +390,7 @@ func (state *State) detachWorkspace(id layoutcore.WorkspaceID) (*tabPayload, boo
 	state.sessions = kept
 	state.syncActiveSession()
 	if state.deck.ActiveWorkspace() == 0 {
-		state.activeSection = sectionHosts
+		state.setActiveSection(sectionHosts)
 		state.activeSessionID = 0
 	}
 	state.rebuildTabOptions()
@@ -445,8 +468,12 @@ func (state *State) attachPayload(payload *tabPayload, drop tabDrop) bool {
 		added = append(added, session.ID)
 	}
 	index := len(state.workspaceTabs)
+	newPlace, hasNewPlace := -1, false
 	if drop.kind == dropReorder {
 		index = drop.boundary
+		if !docking {
+			newPlace, hasNewPlace = state.settingsPlaceAfterWorkspaceDrop(drop, 0)
+		}
 	}
 	id, err := state.deck.Import(payload.dto, renamed, index)
 	if err != nil {
@@ -492,8 +519,11 @@ func (state *State) attachPayload(payload *tabPayload, drop tabDrop) bool {
 	}
 	state.adoptTransfers(payload.transfers)
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.rebuildTabOptions()
+	if hasNewPlace {
+		state.placeSettingsTab(newPlace)
+	}
 	state.refreshWorkspaceViews()
 	state.fitWorkspaceTerminals(id)
 	state.fitSFTP(state.viewport)

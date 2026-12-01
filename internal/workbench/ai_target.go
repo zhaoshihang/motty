@@ -43,8 +43,29 @@ var (
 const maxAITargets = 1 + maxMentions
 
 func aiSessionInfo(session *Session) gate.SessionInfo {
-	return gate.SessionInfo{ID: sessionHandle(session.ID), Title: session.Title, Address: session.Address,
-		Ready: session.term != nil && session.term.shell != nil && session.term.live && !session.term.ended}
+	info := gate.SessionInfo{ID: sessionHandle(session.ID), Title: session.Title, Address: session.Address}
+	if protocol := desktopProtocol(session); protocol != "" {
+		// A remote desktop is ready while its picture is live; the desktop
+		// tools work it, and it has no shell for the others.
+		info.Desktop, info.Ready = protocol, session.desk != nil && !session.desk.ended
+		return info
+	}
+	info.Ready = session.term != nil && session.term.shell != nil && session.term.live && !session.term.ended
+	return info
+}
+
+// desktopProtocol names the protocol of a remote desktop session, "" for any
+// other.
+func desktopProtocol(session *Session) string {
+	switch {
+	case session.desk != nil && session.desk.session != nil:
+		return session.desk.session.Info().Protocol
+	case session.host.Protocol == protocolVNC:
+		return "VNC"
+	case session.host.Protocol == protocolRDP:
+		return "RDP"
+	}
+	return ""
 }
 
 // Resolve identity through the current catalog, never a session alias or address.
@@ -292,7 +313,12 @@ func (state *State) aiTargetBackend(target gate.SessionInfo, references ...gate.
 		if !aiSessionInfo(session).Ready {
 			return errNoShell
 		}
-		binding := aiSessionBinding{info: info, terminal: session.term, done: session.term.shell.Done()}
+		binding := aiSessionBinding{info: info, terminal: session.term}
+		if session.desk != nil {
+			binding.terminal, binding.desk, binding.done = nil, session.desk, session.desk.session.Done()
+		} else {
+			binding.done = session.term.shell.Done()
+		}
 		select {
 		case <-binding.done:
 			return errNoShell
@@ -339,7 +365,13 @@ func (backend *aiBackend) session(handle string) (*Session, error) {
 		if err != nil {
 			return nil, err
 		}
-		if session.term != binding.terminal || !aiSessionInfo(session).Ready || session.term.shell.Done() != binding.done {
+		changed := !aiSessionInfo(session).Ready
+		if binding.desk != nil {
+			changed = changed || session.desk != binding.desk
+		} else {
+			changed = changed || session.term != binding.terminal || session.term.shell.Done() != binding.done
+		}
+		if changed {
 			return nil, errors.New("target connection changed or disconnected; send a new request after reconnecting")
 		}
 		select {
@@ -357,7 +389,7 @@ func (state *State) aiTabTerminals(workspace layoutcore.WorkspaceID) []uint32 {
 	var panes [8]layoutcore.Pane
 	var ids []uint32
 	for _, pane := range state.deck.Panes(workspace, panes[:0]) {
-		if session, ok := state.sessionByIDPointer(uint32(pane.SessionID)); ok && session.term != nil && aiSessionInfo(session).Ready {
+		if session, ok := state.sessionByIDPointer(uint32(pane.SessionID)); ok && session.term != nil && desktopProtocol(session) == "" && aiSessionInfo(session).Ready {
 			ids = append(ids, session.ID)
 		}
 	}
@@ -367,7 +399,7 @@ func (state *State) aiTabTerminals(workspace layoutcore.WorkspaceID) []uint32 {
 func (state *State) aiTargetOptions() []components.SelectItem {
 	m := state.messages.AIPanel
 	selected := state.aiSelectedIDs()
-	options := []components.SelectItem{{ID: hitAITargets.At(0), Label: m.TargetNone, Selected: len(selected) == 0}}
+	options := []components.SelectItem{{ID: hitAITargets.At(0), Label: m.TargetNone, Selected: len(selected) == 0, Icon: lucideIcons[iconTerminal]}}
 	for _, tab := range state.workspaceTabs {
 		ids := state.aiTabTerminals(tab.ID)
 		if len(ids) < 2 {
@@ -541,7 +573,7 @@ func (state *State) paintAITargetSelect(canvas *gfx.Canvas) {
 			suffix = more
 			hint = state.aiConversationTargetLabel(target, state.aiExtraTargets()...) + " · " + status
 		}
-		hint += ". " + m.TargetHint
+		hint += "\n" + m.TargetHint
 	}
 	const targetChromeWidth = float32(66) // select text insets, leading icon and chevron
 	// The selector sits in the composer among pills that are one type step below
@@ -571,7 +603,7 @@ func (state *State) paintAITargetSelect(canvas *gfx.Canvas) {
 	// dialog. Lowering it to drawerLayer to fix the bleed would move the problem
 	// to the list instead of solving it.
 	layer := popupLayer
-	if state.aiReserve(state.deck.ActiveWorkspace(), state.viewport) == 0 {
+	if !state.aiDocked(state.deck.ActiveWorkspace(), state.viewport) {
 		layer = dialogLayer + 1
 		canvas.PushFocusScope(dialogScope)
 		defer canvas.PopFocusScope()

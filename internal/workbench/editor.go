@@ -23,6 +23,7 @@ type hostEditor struct {
 	label   text.Editor
 	address text.Editor
 	user    text.Editor
+	notes   text.Editor
 	// password is the value shown in this dialog: what was typed, or the saved one
 	// read back from the vault. It is never copied into Host; a successful submit
 	// stores it separately.
@@ -35,10 +36,19 @@ type hostEditor struct {
 	// passwordSaved says the password field was filled from the vault when the
 	// dialog opened, so that emptying it means taking the password away.
 	passwordSaved bool
-	group         text.Editor
-	groupPicker   hostGroupPicker
-	tags          text.Editor
-	tagPicker     hostTagPicker
+	// loginPassword answers the password prompt of the host's login command
+	// (su, enable). Like password it is read back from the vault when the dialog
+	// opens, and loginPasswordSaved lets an emptied field take it away.
+	loginPassword      text.Editor
+	loginPasswordSaved bool
+	// keyLostError is the dialog error a failed save put up because the vault's key
+	// is gone. The recovery button shows only while that error is still the one
+	// on screen, so a later, unrelated error does not keep offering it.
+	keyLostError string
+	group        text.Editor
+	groupPicker  hostGroupPicker
+	tags         text.Editor
+	tagPicker    hostTagPicker
 	// encoding is the remote charset the host's shells use: empty is UTF-8.
 	encoding string
 	icon     hostIcon
@@ -94,6 +104,9 @@ type hostEditor struct {
 	// interactiveOnly is the host's "Interactive session only" switch: it keeps
 	// the connection to the pty and shell a gateway permits.
 	interactiveOnly bool
+	// deviceConsole is the host's "Network device CLI" switch. It implies the
+	// interactive session only, whose switch then shows checked and inert.
+	deviceConsole bool
 	// agentAccess is the "Allow MCP agents to use this host" switch. It is not
 	// part of the host: it is kept for this computer (see savedState.AgentHosts).
 	agentAccess        bool
@@ -118,6 +131,10 @@ type hostEditor struct {
 	// for a host that sets any of them and for a value that fails validation.
 	advancedOpen bool
 
+	wslDistro                         string
+	wslUseUser, wslNoGUI              bool
+	wslUser, wslDirectory, wslCommand text.Editor
+
 	protocol hostProtocol
 	// terminal is an SSH host's terminal transport: SSH itself or mosh.
 	terminal hostTerminal
@@ -127,18 +144,27 @@ type hostEditor struct {
 	connection       hostConnectionType
 	connectionBefore hostConnectionType
 	flow             serial.Flow
+	// backspace is the byte the Backspace key of a host that asks for it sends.
+	backspace backspaceKey
 	// viaSSH, clipboard and chromeless are the switches of a VNC or RDP host;
-	// console, noAudio, standardSecurity and legacyTLS are RDP's own: the
-	// server's console (administrative) session, muting remote sound, Standard
-	// RDP Security without TLS or NLA, and the RSA key exchange TLS suites an
-	// old server needs.
-	viaSSH, clipboard, console, noAudio, standardSecurity, legacyTLS, chromeless bool
+	// console, noAudio, microphone, allMonitors, standardSecurity and legacyTLS
+	// are RDP's own: the server's console (administrative) session, muting
+	// remote sound, forwarding the local microphone, covering every monitor
+	// when fullscreen, Standard RDP Security without TLS or NLA,
+	// and the RSA key exchange TLS suites an old server needs.
+	viaSSH, clipboard, console, noAudio, microphone, allMonitors, standardSecurity, legacyTLS, chromeless bool
 	// colorDepth, desktopEncoding and effects are a desktop host's quality
 	// choices: the bits per pixel (zero is 32), the VNC encoding listed first,
 	// and the visual effects an RDP server may render.
 	colorDepth      int
 	desktopEncoding desktop.Encoding
 	effects         desktop.Effects
+	// resolution is the remote resolution choice of an RDP host, and
+	// resolutionCustom the size typed when the choice is a custom one.
+	resolution       desktopSize
+	resolutionCustom text.Editor
+	// desktopScale is the remote interface scale choice of an RDP host.
+	desktopScale desktopScale
 	// ports are the serial ports found when the picker was last opened.
 	ports []serial.Port
 }
@@ -156,10 +182,13 @@ const (
 	fieldColor
 	fieldAlgorithms
 	fieldOTP
+	fieldLoginPassword
 	fieldPassphrase
 	fieldLoginCommand
 	fieldIdleInterval
 	fieldIdleInputCustom
+	fieldResolution
+	fieldNotes
 	fieldCount
 )
 
@@ -184,14 +213,20 @@ func (editor *hostEditor) field(field hostField) *text.Editor {
 		return &editor.algorithms
 	case fieldOTP:
 		return &editor.otp
+	case fieldLoginPassword:
+		return &editor.loginPassword
 	case fieldPassphrase:
 		return &editor.passphrase
 	case fieldLoginCommand:
 		return &editor.loginCommand
 	case fieldIdleInterval:
 		return &editor.idleInterval
+	case fieldResolution:
+		return &editor.resolutionCustom
 	case fieldIdleInputCustom:
 		return &editor.idleInputCustom
+	case fieldNotes:
+		return &editor.notes
 	default:
 		return &editor.port
 	}
@@ -201,10 +236,14 @@ func (editor *hostEditor) field(field hostField) *text.Editor {
 // carry them.
 func (editor *hostEditor) value(field hostField) string {
 	raw := editor.field(field).String()
-	if field == fieldLoginCommand {
+	switch field {
+	case fieldLoginCommand:
 		return normalizeLoginCommand(raw)
+	case fieldNotes:
+		return normalizeHostNotes(raw)
+	default:
+		return strings.TrimSpace(raw)
 	}
-	return strings.TrimSpace(raw)
 }
 
 // moshTerminal reports whether the form describes a mosh session, whose
@@ -236,13 +275,29 @@ func (editor *hostEditor) validate(hosts []Host, ignoreID uint32, messages i18n.
 	if editor.value(fieldLabel) == "" {
 		return messages.ErrLabelRequired
 	}
-	if editor.value(fieldAddress) == "" {
+	if editor.protocol != protocolWSL && editor.value(fieldAddress) == "" {
 		if editor.protocol == protocolSerial {
 			return messages.ErrDeviceRequired
 		}
 		return messages.ErrAddressRequired
 	}
-	if editor.protocol == protocolSerial {
+	if editor.protocol == protocolWSL {
+		if !validEndpoint(protocolWSL, editor.wslDistro) {
+			return messages.WSL.ErrDistribution
+		}
+		user := strings.TrimSpace(editor.wslUser.String())
+		if editor.wslUseUser && (user == "" || !validWSLUser(user)) {
+			return messages.WSL.ErrUser
+		}
+		if !validWSLDirectory(editor.wslDirectory.String()) {
+			editor.advancedOpen = true
+			return messages.WSL.ErrDirectory
+		}
+		if !validSingleLineCommand(editor.wslCommand.String()) {
+			editor.advancedOpen = true
+			return messages.SettingsLocalStartupInvalid
+		}
+	} else if editor.protocol == protocolSerial {
 		if !validEndpoint(protocolSerial, editor.value(fieldAddress)) {
 			return messages.Tools.ErrSerialDevice
 		}
@@ -254,6 +309,11 @@ func (editor *hostEditor) validate(hosts []Host, ignoreID uint32, messages i18n.
 	}
 	if editor.protocol == protocolRDP && editor.value(fieldUser) == "" {
 		return messages.Desktop.ErrRDPUser
+	}
+	if editor.protocol == protocolRDP {
+		if _, ok := editor.resolutionSize(); !ok {
+			return messages.Desktop.ErrResolution
+		}
 	}
 	if editor.protocol == protocolSSH && editor.value(fieldOTP) != "" {
 		if _, err := otp.Parse(editor.value(fieldOTP)); err != nil {
@@ -287,7 +347,7 @@ func (editor *hostEditor) validate(hosts []Host, ignoreID uint32, messages i18n.
 		editor.advancedOpen = true
 		return messages.Tools.ErrMoshForwarding
 	}
-	if editor.moshTerminal() && editor.interactiveOnly {
+	if editor.moshTerminal() && (editor.interactiveOnly || editor.deviceConsole) {
 		editor.advancedOpen = true
 		return messages.Tools.ErrMoshInteractive
 	}
@@ -311,6 +371,9 @@ func (editor *hostEditor) validate(hosts []Host, ignoreID uint32, messages i18n.
 	if _, ok := normalizeHostColor(editor.value(fieldColor)); !ok {
 		return messages.ErrHostColorInvalid
 	}
+	if !validHostNotes(editor.value(fieldNotes)) {
+		return messages.ErrHostNotesInvalid
+	}
 	candidate := editor.host(0)
 	for _, host := range hosts {
 		if host.ID != ignoreID && sameHost(host, candidate) && sameHostGroup(host, candidate) {
@@ -327,12 +390,15 @@ var serialPorts = serial.Ports
 func (editor *hostEditor) load(host Host) {
 	editor.agentAccessChanged = false
 	editor.form = hostFormScroll{}
+	editor.notes = text.Editor{}
+	editor.notes.Insert(host.Notes)
 	editor.color = text.Editor{}
 	editor.color.Insert(host.Color)
 	editor.label = text.Editor{}
 	editor.address = text.Editor{}
 	editor.user = text.Editor{}
 	editor.password, editor.passphrase, editor.passphraseFor, editor.passwordSaved = text.Editor{}, text.Editor{}, "", false
+	editor.keyLostError = ""
 	editor.group = text.Editor{}
 	editor.tags = text.Editor{}
 	editor.tagPicker = hostTagPicker{}
@@ -347,6 +413,7 @@ func (editor *hostEditor) load(host Host) {
 	editor.loadIdleKeepAlive(host)
 	editor.remoteLogPaths = host.RemoteLogPaths
 	editor.otp, editor.otpSaved, editor.otpRemove = text.Editor{}, false, false
+	editor.loginPassword, editor.loginPasswordSaved = text.Editor{}, false
 	editor.algoMode = host.algoMode()
 	editor.auth, editor.identity, editor.credential = host.Auth, host.Identity, host.Credential
 	editor.sshOptions = host.SSHOptions.Clone()
@@ -355,11 +422,12 @@ func (editor *hostEditor) load(host Host) {
 	editor.forwardX11 = host.ForwardX11
 	editor.agentForward = host.AgentForward
 	editor.interactiveOnly = host.InteractiveOnly
+	editor.deviceConsole = host.DeviceConsole
 	editor.noHistory = host.NoHistory
 	editor.proxy, editor.proxyProfile, editor.proxyBypass = cloneOutboundProxy(host.Proxy), host.ProxyProfile, host.ProxyBypass
 	editor.proxyPassword = ""
 	editor.transfer = host.Transfer
-	editor.advancedOpen = host.isSSH() && (host.Algo != nil || host.ForwardX11 || host.AgentForward || host.InteractiveOnly || host.NoHistory || host.IdentitiesOnly || host.LoginCommand != "" || host.LoginCommandPolicy != loginFailureStop)
+	editor.advancedOpen = host.isSSH() && (host.Algo != nil || host.ForwardX11 || host.AgentForward || host.interactiveOnly() || host.NoHistory || host.IdentitiesOnly || host.LoginCommand != "" || host.LoginCommandPolicy != loginFailureStop)
 	if idleKeepAliveProtocol(host.Protocol) && (host.IdleKeepAlive > 0 || host.IdleInput != idleInputProtocolDefault) {
 		editor.advancedOpen = true
 	}
@@ -367,24 +435,40 @@ func (editor *hostEditor) load(host Host) {
 		editor.algorithms.Insert(host.Algo.list)
 	}
 	editor.label.Insert(host.Label)
-	editor.address.Insert(host.Address)
-	editor.user.Insert(host.User)
+	editor.loadWSL(host)
+	if !host.isWSL() {
+		editor.address.Insert(host.Address)
+		editor.user.Insert(host.User)
+	}
 	editor.group.Insert(host.Group)
 	editor.tags.Insert(formatHostTags(host))
 	editor.icon, editor.iconChosen, editor.system = host.Icon, true, host.System
 	editor.protocol, editor.flow = host.Protocol, host.Line.Flow
+	editor.backspace = backspaceDEL
+	if hostAsksBackspace(host.Protocol, host.Terminal) {
+		editor.backspace = host.Backspace
+	}
 	editor.terminal = host.Terminal
 	editor.viaSSH, editor.clipboard, editor.chromeless = host.ViaSSH, host.Clipboard, host.Chromeless
 	editor.console = host.Protocol == protocolRDP && host.Console
 	editor.noAudio = host.Protocol == protocolRDP && host.NoAudio
+	editor.microphone = host.Protocol == protocolRDP && host.Microphone
+	editor.allMonitors = host.Protocol == protocolRDP && host.AllMonitors
 	editor.standardSecurity = host.Protocol == protocolRDP && host.StandardSecurity
 	editor.legacyTLS = host.Protocol == protocolRDP && host.LegacyTLS
 	editor.colorDepth, editor.desktopEncoding, editor.effects = 0, desktop.EncodingAuto, desktop.DefaultEffects()
+	editor.resolution, editor.resolutionCustom, editor.desktopScale = desktopSize{}, text.Editor{}, desktopScaleDefault
 	switch host.Protocol {
 	case protocolVNC:
 		editor.colorDepth, editor.desktopEncoding = host.ColorDepth, host.PreferredEncoding
 	case protocolRDP:
-		editor.colorDepth, editor.effects = host.ColorDepth, host.desktopEffects()
+		editor.colorDepth, editor.effects, editor.desktopScale = host.ColorDepth, host.desktopEffects(), host.DesktopScale
+		if size, fixed := host.fixedDesktopSize(); fixed {
+			editor.resolution = desktopSizeChoice(size)
+			if editor.resolution == customDesktopSize {
+				editor.resolutionCustom.Insert(size.String())
+			}
+		}
 	}
 	if host.Protocol == protocolSerial {
 		editor.port.Insert(host.Line.String())
@@ -392,6 +476,19 @@ func (editor *hostEditor) load(host Host) {
 		return
 	}
 	editor.port.Insert(strconv.Itoa(int(host.Port)))
+}
+
+func (editor *hostEditor) loadWSL(host Host) {
+	editor.wslDistro, editor.wslUseUser, editor.wslNoGUI = "", false, false
+	editor.wslUser, editor.wslDirectory, editor.wslCommand = text.Editor{}, text.Editor{}, text.Editor{}
+	if !host.isWSL() {
+		return
+	}
+	editor.wslDistro, editor.wslUseUser, editor.wslNoGUI = host.Address, host.User != "", host.WSLNoGUI
+	editor.wslUser.Insert(host.User)
+	editor.wslDirectory.Insert(host.WSLDirectory)
+	editor.wslCommand.Insert(host.LoginCommand)
+	editor.advancedOpen = host.WSLDirectory != "" || host.LoginCommand != "" || host.WSLNoGUI || host.NoHistory
 }
 
 // host builds the host the form currently describes.
@@ -403,16 +500,27 @@ func (editor *hostEditor) host(id uint32) Host {
 		ID:       id,
 		Label:    editor.value(fieldLabel),
 		Group:    editor.value(fieldGroup),
+		Notes:    editor.value(fieldNotes),
 		Icon:     editor.icon,
 		Address:  editor.value(fieldAddress),
 		User:     editor.value(fieldUser),
 		Protocol: editor.protocol,
 		Encoding: editor.encoding,
 	}
-	if editor.protocol == protocolSerial {
+	if host.isWSL() {
+		host.Address, host.User = editor.wslDistro, ""
+		if editor.wslUseUser {
+			host.User = strings.TrimSpace(editor.wslUser.String())
+		}
+		host.WSLDirectory, host.WSLNoGUI = editor.wslDirectory.String(), editor.wslNoGUI
+		host.LoginCommand, host.NoHistory = strings.TrimSpace(editor.wslCommand.String()), editor.noHistory
+	} else if editor.protocol == protocolSerial {
 		host.Line, _ = serial.ParseLine(editor.value(fieldPort), editor.flow)
 	} else {
 		host.Port, _ = editor.portNumber()
+	}
+	if hostAsksBackspace(editor.protocol, editor.terminal) {
+		host.Backspace = editor.backspace
 	}
 	if editor.protocol == protocolVNC || editor.protocol == protocolRDP {
 		host.ViaSSH, host.Clipboard, host.Chromeless = editor.viaSSH, editor.clipboard, editor.chromeless
@@ -420,9 +528,17 @@ func (editor *hostEditor) host(id uint32) Host {
 	if editor.protocol == protocolRDP {
 		host.Console = editor.console
 		host.NoAudio = editor.noAudio
+		host.Microphone = editor.microphone
+		host.AllMonitors = editor.allMonitors
 		host.StandardSecurity = editor.standardSecurity
 		host.LegacyTLS = editor.legacyTLS
 		host.ColorDepth = rdpColorDepth(editor.colorDepth)
+		if size, ok := editor.resolutionSize(); ok {
+			host.DesktopWidth, host.DesktopHeight = savedDesktopSize(size.width, size.height)
+		}
+		// A fixed resolution is at 100% whatever the choice; it is kept for
+		// when the host follows its pane again.
+		host.DesktopScale = editor.desktopScale
 		if editor.effects != desktop.DefaultEffects() {
 			effects := editor.effects
 			host.Effects = &effects
@@ -442,6 +558,7 @@ func (editor *hostEditor) host(id uint32) Host {
 		host.ForwardX11 = editor.forwardX11
 		host.AgentForward = editor.agentForward
 		host.InteractiveOnly = editor.interactiveOnly
+		host.DeviceConsole = editor.deviceConsole
 		host.NoHistory = editor.noHistory
 		host.LoginCommand = editor.value(fieldLoginCommand)
 		host.LoginCommandPolicy = editor.loginFailurePolicy
@@ -454,7 +571,7 @@ func (editor *hostEditor) host(id uint32) Host {
 			host.Algo = &hostAlgo{mode: algoCustom, list: editor.value(fieldAlgorithms)}
 		}
 	}
-	if editor.protocol != protocolSerial {
+	if editor.protocol != protocolSerial && !host.isWSL() {
 		host.Proxy = cloneOutboundProxy(editor.proxy)
 		host.ProxyProfile, host.ProxyBypass = editor.proxyProfile, editor.proxyBypass
 	}
@@ -478,12 +595,15 @@ func (editor *hostEditor) host(id uint32) Host {
 
 // reset clears every field back to defaults for a fresh dialog session.
 func (editor *hostEditor) reset() {
+	editor.loadWSL(Host{})
 	editor.form = hostFormScroll{}
+	editor.notes = text.Editor{}
 	editor.color = text.Editor{}
 	editor.label = text.Editor{}
 	editor.address = text.Editor{}
 	editor.user = text.Editor{}
 	editor.password, editor.passphrase, editor.passphraseFor, editor.passwordSaved = text.Editor{}, text.Editor{}, "", false
+	editor.keyLostError = ""
 	editor.group = text.Editor{}
 	editor.tags = text.Editor{}
 	editor.tagPicker = hostTagPicker{}
@@ -497,18 +617,21 @@ func (editor *hostEditor) reset() {
 	editor.resetIdleKeepAlive()
 	editor.remoteLogPaths = nil
 	editor.otp, editor.otpSaved, editor.otpRemove = text.Editor{}, false, false
+	editor.loginPassword, editor.loginPasswordSaved = text.Editor{}, false
 	editor.algoMode, editor.auth, editor.identity, editor.credential = algoDefault, authAutomatic, "", ""
 	editor.sshOptions = nil
 	editor.identitiesOnly = false
 	editor.authOpen, editor.identityOpen, editor.credentialOpen = false, false, false
 	editor.forwardX11, editor.agentForward, editor.noHistory, editor.transfer = false, false, false, transferAuto
+	editor.interactiveOnly, editor.deviceConsole = false, false
 	editor.agentAccess = false
 	editor.agentAccessChanged = false
 	editor.proxy, editor.proxyPassword = nil, ""
 	editor.advancedOpen = false
 	editor.port.Insert(strconv.Itoa(defaultPort))
 	editor.protocol, editor.terminal, editor.flow = protocolSSH, terminalSSH, serial.FlowNone
-	editor.viaSSH, editor.clipboard, editor.console, editor.noAudio, editor.standardSecurity, editor.legacyTLS, editor.chromeless = false, false, false, false, false, false, false
+	editor.backspace = backspaceDEL
+	editor.viaSSH, editor.clipboard, editor.console, editor.noAudio, editor.microphone, editor.allMonitors, editor.standardSecurity, editor.legacyTLS, editor.chromeless = false, false, false, false, false, false, false, false, false
 	editor.colorDepth, editor.desktopEncoding, editor.effects = 0, desktop.EncodingAuto, desktop.DefaultEffects()
 }
 
@@ -519,6 +642,27 @@ func defaultPortText(protocol hostProtocol) string {
 		return serial.Default.String()
 	}
 	return strconv.Itoa(int(Host{Protocol: protocol}.defaultPort()))
+}
+
+// chooseBaud writes a rate the common-rate select chose into the line field,
+// keeping the frame the line names. A line that does not parse keeps what
+// follows its first word, so mistyping the rate does not cost the frame.
+func (editor *hostEditor) chooseBaud(baud string) {
+	rate, err := strconv.Atoi(baud)
+	if err != nil {
+		return
+	}
+	line := editor.value(fieldPort)
+	if settings, err := serial.ParseLine(line, editor.flow); err == nil {
+		settings.Baud = int32(rate)
+		line = settings.String()
+	} else if fields := strings.FieldsFunc(line, serialLineSeparator); len(fields) > 1 {
+		line = baud + " " + strings.Join(fields[1:], " ")
+	} else {
+		line = baud
+	}
+	editor.port = text.Editor{}
+	editor.port.Insert(line)
 }
 
 // setProtocol switches the form to another protocol. A port or line the user has
@@ -572,6 +716,12 @@ func (editor *hostEditor) applyProtocol(previous hostProtocol) {
 				break
 			}
 		}
+	}
+	// The Backspace key belongs to the console protocols that ask for it, and
+	// serial and Telnet keep the choice between them. An SSH host starts on
+	// DEL, so a choice made for a console is not carried into one, nor back.
+	if protocol == protocolSSH || previous == protocolSSH {
+		editor.backspace = backspaceDEL
 	}
 	editor.protocol = protocol
 	if protocol != protocolSSH {

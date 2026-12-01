@@ -93,7 +93,7 @@ func (s *State) clickNoteFindActions(id gfx.ID) bool {
 // and visual-row navigation. Commands act on the shared draft's active view.
 func (s *State) noteEditingKey(e gfx.KeyEvent) gfx.EventResult {
 	n := s.noteContent()
-	if !s.notesVisible() || s.noteSidebarVisible() || n.selected == "" || n.view.menu != "" || n.view.popup != "" || n.confirm != "" || e.Release {
+	if !s.notesVisible() || n.selected == "" || n.view.menu != "" || n.view.popup != "" || n.confirm != "" || e.Release {
 		return gfx.EventResult{}
 	}
 	inFind := e.Target == hitNoteFind && n.editing.findOpen
@@ -175,7 +175,7 @@ func (s *State) declareNoteFindBar(c ui.C, n *notesUI) {
 	height := components.FindBarHeight(s.Theme(), false)
 	ui.Row(c).Height(height).FillWidth().MarginSides(0, 16, 6, 16).Gap(6).Items(ui.Center).Children(func() {
 		p.find.Bind(&f.Query)
-		field := ui.TextFieldID(c, hitNoteFind, &p.find, s.noteText("Find in note", "在当前笔记中查找"), s.noteText("Find in note", "在当前笔记中查找")).
+		field := ui.TextField(c, &p.find, s.noteText("Find in note", "在当前笔记中查找"), s.noteText("Find in note", "在当前笔记中查找"), ui.WithID(hitNoteFind)).
 			Height(height - 6).Grow(1)
 		if field.Submitted() {
 			s.stepNoteFind(n, true)
@@ -191,7 +191,9 @@ func (s *State) declareNoteFindBar(c ui.C, n *notesUI) {
 		}
 	})
 	if n.editing.findFocus {
-		c.Canvas().RequestFocus(hitNoteFind)
+		// One-shot: the terminal beside the panel asks for the keyboard on every
+		// paint, and a repeated request would take the find field's back.
+		c.Canvas().RequestFocusOnce(hitNoteFind)
 		n.editing.findFocus = false
 	}
 }

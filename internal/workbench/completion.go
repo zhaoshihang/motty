@@ -3,6 +3,7 @@ package workbench
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"motty/internal/cmdhistory"
 	"motty/internal/completion"
 	"motty/internal/i18n"
+	"motty/internal/netclient"
 	"motty/internal/pathcomp"
 )
 
@@ -32,10 +34,11 @@ import (
 var completionHits = tree.Feature("command-completion")
 
 var (
-	hitCompletionOpen    = tree.ID(completionHits, "completion-open")
-	hitCompletionDismiss = tree.ID(completionHits, "completion-dismiss")
-	hitCompletionList    = tree.Sub(completionHits, tree.Name("completion-list"))
-	hitCompletionUpdate  = tree.ID(completionHits, "completion-update")
+	hitCompletionOpen              = tree.ID(completionHits, "completion-open")
+	hitCompletionDismiss           = tree.ID(completionHits, "completion-dismiss")
+	hitCompletionList              = tree.Sub(completionHits, tree.Name("completion-list"))
+	hitCompletionUpdate            = tree.ID(completionHits, "completion-update")
+	hitCompletionUpdateDirectRetry = tree.ID(completionHits, "completion-update-direct-retry")
 
 	hitSettingsCompletionOff  = tree.ID(settingsHits, "settings-completion-off")
 	hitSettingsCompletionList = tree.ID(settingsHits, "settings-completion-list")
@@ -159,6 +162,7 @@ type completionUI struct {
 	// against had loaded; it starts when the load finishes.
 	updatePending bool
 	updateErr     error
+	proxyFailed   bool
 	// updateStats belongs to the catalog this window holds; it is adopted
 	// together with the catalog from the shared store, so every window shows
 	// the counters of the same generation.
@@ -379,6 +383,7 @@ func (state *State) adoptCompletionUpdate() {
 			c.cancelUpdate = nil
 		}
 		c.updateErr = result.err
+		c.proxyFailed = netclient.IsProxyUnavailable(result.err)
 		state.adoptCompletionCatalog()
 		installed := result.err == nil && result.installed && c.catalog != nil
 		if installed {
@@ -506,18 +511,32 @@ func (state *State) forgetCompletionHistory() {
 // updateCompletions only starts once the baseline is available. The shared
 // store serializes download, validation and installation across all windows.
 func (state *State) updateCompletions() {
+	state.updateCompletionsWithClient(nil)
+}
+
+// updateCompletionsDirect retries the catalog update bypassing the desktop
+// proxy settings when the previous attempt failed due to proxy unavailability.
+func (state *State) updateCompletionsDirect() {
+	state.updateCompletionsWithClient(completion.DirectUpdateClient())
+}
+
+func (state *State) updateCompletionsWithClient(client *http.Client) {
 	c := &state.completion
 	if c.updating {
 		return
 	}
 	if completion.CatalogPath(state.options.StatePath) == "" {
 		c.updateErr = fmt.Errorf("%s", state.messages.Completion.NoDataDir)
+		c.proxyFailed = false
 		return
 	}
 	if c.catalog == nil || c.store == nil {
 		c.updatePending = true
 		state.loadCompletionCatalog()
 		return
+	}
+	if client == nil {
+		client = completion.UpdateClient()
 	}
 	ctx, cancel := context.WithCancel(state.completionContext())
 	c.updating, c.updateErr, c.cancelUpdate = true, nil, cancel
@@ -538,7 +557,7 @@ func (state *State) updateCompletions() {
 	}
 	go func() {
 		defer c.workers.Done()
-		_, _, _, installed, err := store.Update(ctx, completion.UpdateClient())
+		_, _, _, installed, err := store.Update(ctx, client)
 		ready <- completionUpdateResult{err: err, installed: installed}
 		for _, invalidate := range wake {
 			invalidate()
@@ -650,20 +669,12 @@ func (state *State) completionEligible(session *Session) bool {
 }
 
 // completionReady holds the eligibility conditions that do not depend on how
-// the prompt is proven. A caller that has already read the screen line can
-// reuse that proof through completionEligibleWithScreenProof instead of making
-// the recorder scan the screen again.
+// the prompt is proven.
 func (state *State) completionReady(session *Session) bool {
 	if session == nil || session.term == nil || session.host.NoHistory {
 		return false
 	}
 	return session.term.suggestionPending == nil && !session.term.preedit.Composing
-}
-
-// completionEligibleWithScreenProof is completionEligible for a caller that
-// already established the screen prompt for this line.
-func (state *State) completionEligibleWithScreenProof(session *Session, screenProof bool) bool {
-	return state.completionReady(session) && (screenProof || state.inputGuardAvailable(session))
 }
 
 // completionScreenPrompt is the prompt proof for a shell that reports no
@@ -681,7 +692,7 @@ func (state *State) completionScreenPrompt(session *Session) bool {
 	if t.inputGuard.active || !state.terminalOwnedByShell(session) {
 		return false
 	}
-	line, prompt, ok := t.recorder.LinePrompt(cmdhistory.TermScreen{Term: t.screen})
+	line, prompt, ok := t.recorder.LinePromptAllowingSuggestion(cmdhistory.TermScreen{Term: t.screen})
 	if !ok || strings.TrimSpace(line) == "" {
 		return false
 	}
@@ -784,7 +795,7 @@ func (state *State) openCompletions() {
 // read opens with its loading row.
 func (state *State) openCompletionList(session *Session) {
 	t := session.term
-	line, ok := t.recorder.Line(cmdhistory.TermScreen{Term: t.screen})
+	line, ok := t.recorder.LineAllowingSuggestion(cmdhistory.TermScreen{Term: t.screen})
 	if !ok || strings.TrimSpace(line) == "" {
 		return
 	}
@@ -810,7 +821,7 @@ func (state *State) closeCompletionList() {
 // path context so typing more of the same argument does not reopen it.
 func (state *State) dismissCompletion(session *Session) {
 	if state.completion.list.auto && session != nil && session.term != nil {
-		if line, ok := session.term.recorder.Line(cmdhistory.TermScreen{Term: session.term.screen}); ok {
+		if line, ok := session.term.recorder.LineAllowingSuggestion(cmdhistory.TermScreen{Term: session.term.screen}); ok {
 			if ctx, ok := pathcomp.Parse(line); ok {
 				key := ""
 				if ctx.Path {
@@ -838,7 +849,7 @@ func (state *State) completionRebuild(session *Session) {
 		state.closeCompletionList()
 		return
 	}
-	line, ok := t.recorder.Line(cmdhistory.TermScreen{Term: t.screen})
+	line, ok := t.recorder.LineAllowingSuggestion(cmdhistory.TermScreen{Term: t.screen})
 	if !ok || strings.TrimSpace(line) == "" {
 		state.closeCompletionList()
 		return
@@ -910,7 +921,7 @@ func (state *State) completionRefresh(session *Session) {
 		state.closeCompletionList()
 		return
 	}
-	line, ok := t.recorder.Line(cmdhistory.TermScreen{Term: t.screen})
+	line, ok := t.recorder.LineAllowingSuggestion(cmdhistory.TermScreen{Term: t.screen})
 	if !ok {
 		state.closeCompletionList()
 		return
@@ -945,7 +956,7 @@ func (state *State) completionMaybeAuto(session *Session) {
 		return
 	}
 	t := session.term
-	line, ok := t.recorder.Line(cmdhistory.TermScreen{Term: t.screen})
+	line, ok := t.recorder.LineAllowingSuggestion(cmdhistory.TermScreen{Term: t.screen})
 	if !ok || strings.TrimSpace(line) == "" || cmdhistory.Secret(line) {
 		return
 	}
@@ -1381,7 +1392,7 @@ func (state *State) declareCompletionList(c ui.C, session *Session, bounds gfx.R
 		// play its entrance.
 		Instant: true,
 	}
-	if ui.PopoverWith(c, anchor, &list.open, spec, list.body) {
+	if ui.Popover(c, anchor, &list.open, spec, list.body) {
 		list.open = false
 	}
 }
@@ -1596,22 +1607,4 @@ func humanRelativeTime(now, t time.Time, m i18n.CompletionMessages) string {
 	default:
 		return fmt.Sprintf(m.TimeYearsFmt, int(d/(365*24*time.Hour)))
 	}
-}
-
-// staticGhost is the inline suggestion the catalog adds when history has none:
-// only when exactly one candidate exists, so the ghost never guesses.
-// screenProof is the proof commandGhostSource already read from the screen.
-func (state *State) staticGhost(session *Session, line string, screenProof bool) (string, bool) {
-	if strings.TrimSpace(line) == "" || cmdhistory.Secret(line) || !state.completionEligibleWithScreenProof(session, screenProof) {
-		return "", false
-	}
-	catalog := state.completionCatalog()
-	if catalog == nil {
-		return "", false
-	}
-	result := completion.Complete(catalog, line)
-	if result.Suppressed || len(result.Candidates) != 1 {
-		return "", false
-	}
-	return result.Candidates[0].Insert, result.Candidates[0].Insert != ""
 }

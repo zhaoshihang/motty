@@ -10,12 +10,13 @@ import (
 	"strconv"
 	"time"
 
+	"motty/internal/trzsz"
+	"motty/internal/zmodem"
+
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
-	"motty/internal/trzsz"
-	"motty/internal/zmodem"
 )
 
 // File transfer over the terminal's own stream: ZMODEM (sz and rz) and TRZSZ
@@ -96,8 +97,9 @@ type fileTransfer struct {
 	target  *folderTarget
 	sources []*os.File
 	// progress is what the card shows, refreshed as bytes move.
-	progress    zmodem.Progress
-	dialogError string
+	progress             zmodem.Progress
+	dialogError          string
+	dialogErrorSelection ui.TextSelectionState // what the user selected of dialogError, to copy it
 	// sizeText and doneText are built when the numbers change, not per paint.
 	text transferText
 }
@@ -361,6 +363,9 @@ func (state *State) endTransfer(session *Session) {
 	// waiting on another tab must not be handed back to the transfer that just
 	// ended, and closing that tab must not dismiss the one that takes its place.
 	transfer := session.transfer
+	if tracer, ok := transfer.engine.(zmodem.Tracer); ok {
+		session.lastTransferTrace = tracer.Trace()
+	}
 	session.transfer = fileTransfer{}
 	if transfer.engine != nil && session.term != nil {
 		session.term.transferLeftover = append(session.term.transferLeftover[:0], transfer.engine.Leftover()...)
@@ -882,7 +887,9 @@ func (state *State) declareFileTransferDialog(c ui.C) {
 			return
 		}
 		ui.Column(c).Fill().Children(func() {
-			ui.Text(c, transfer.dialogError).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(pal.danger).LineHeight(20).MarginSides(8, 0, 0, 0)
+			ui.TextSelectionArea(c, &transfer.dialogErrorSelection).Children(func() {
+				ui.Text(c, transfer.dialogError).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(pal.danger).LineHeight(20).MarginSides(8, 0, 0, 0)
+			})
 		})
 	})
 	saveFolder := state.downloadFolder()
@@ -1029,4 +1036,14 @@ func (state *State) declareProgressCard(c ui.C, slot int, spec progressCard) {
 				ui.Button(c, cancel).Small().Secondary().Hit(spec.cancel, cancel)
 			})
 		})
+}
+
+// transferTrace is what the session's newest ZMODEM transfer sent and heard: the
+// running one while it runs, else the one that ended last. It is empty for a
+// tab that has not transferred, and for TRZSZ, which keeps no frame trace.
+func (session *Session) transferTrace() []string {
+	if tracer, ok := session.transfer.engine.(zmodem.Tracer); ok && session.transfer.phase != transferNone {
+		return tracer.Trace()
+	}
+	return session.lastTransferTrace
 }

@@ -135,7 +135,9 @@ func (state *State) terminalControlPointer(session *Session, event gfx.PointerEv
 	}
 	if part, ok := event.Target.In(session.term.parts); ok {
 		if part == terminalPartScrollbar {
-			return state.terminalScrollbarPointer(session, event)
+			// The bar's press belongs to viva's scrollbar gesture, which runs while
+			// the grid is painted; the pointer routing leaves it to that paint.
+			return gfx.EventResult{}
 		}
 		if part == terminalPartGhostHint {
 			return state.terminalGhostHintPointer(session, event)
@@ -268,7 +270,7 @@ func (state *State) declareTerminalPane(c ui.C, session *Session, bounds gfx.Rec
 		Y:      bounds.Y + chrome.top,
 		Width:  bounds.Width,
 		Height: max(bounds.Height-chrome.top, 0),
-	}, state.cellWidth, state.cellHeight, state.padding())
+	}, state.cellWidth, state.cellHeight, state.paddingFor(t))
 	inactive := state.paneIsInactive(session.ID)
 	inSplit := state.paneInSplit(session.ID)
 	barBackground, barBorder := state.pal.workspace, state.pal.line
@@ -319,15 +321,18 @@ func (state *State) declareTerminalPane(c ui.C, session *Session, bounds gfx.Rec
 			case showingInputNotice:
 				state.declareTerminalInputNotice(c, session, bounds.Width)
 			case noticeReserved:
-				ui.Slot(c).Height(inputNoticeHeight).FillWidth().Shrink(0).Background(state.ground(state.termPal.terminal))
+				ui.Slot(c).Height(inputNoticeHeight).FillWidth().Shrink(0).Background(state.terminalGround())
 			}
 			c.Part(terminalControlPart)
 			label := t.accessibleName(state.messages.LabelTerminalFmt, session.Address)
+			// The pointer follows what the program asked for, so it is read for
+			// each declaration, not once with the handlers.
+			t.handlers.Cursor = t.pointerCursor()
 			terminal := ui.Control(c, label, &t.handlers)
 			if session.ID == state.activeSessionID && !t.find.open {
 				terminal.AutoFocus()
 			}
-			terminal.Grow(1).FillWidth().Background(state.ground(state.termPal.terminal)).Draw(t.controlDraw)
+			terminal.Grow(1).FillWidth().Background(state.terminalGround()).Draw(t.controlDraw)
 		})
 	})
 	state.declareCompletionList(c, session, bounds, geometry)
@@ -340,7 +345,8 @@ func (state *State) drawTerminalControl(d *ui.DrawContext, sessionID uint32) {
 	if !ok || session.term == nil {
 		return
 	}
-	geometry := terminalGeometryForArea(d.Rect, state.cellWidth, state.cellHeight, state.padding())
+	session.term.expireSync()
+	geometry := terminalGeometryForArea(d.Rect, state.cellWidth, state.cellHeight, state.paddingFor(session.term))
 	state.paintGridControl(d.Canvas, session, geometry, terminalGridFocused(d.Canvas, session, d.State.Focused))
 }
 

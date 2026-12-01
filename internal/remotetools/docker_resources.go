@@ -80,8 +80,8 @@ func Resources(ctx context.Context, runner Runner, kind Kind) ([]Resource, error
 	}
 	if err != nil {
 		text := strings.TrimSpace(string(output))
-		if missingDockerCLI(output) {
-			return nil, ErrNoDocker
+		if missingContainerCLI(output) {
+			return nil, ErrNoContainerRuntime
 		}
 		if text == "" {
 			return nil, err
@@ -166,12 +166,52 @@ func ValidName(name string) bool { return validName(name) }
 // PullCommand is the command line that pulls an image, for the user to run in
 // their own terminal: a pull takes as long as the network does, prints its
 // progress, and the user may want to stop it.
-func PullCommand(reference string) (string, bool) {
-	if !referencePattern.MatchString(reference) {
+func PullCommand(runtime Runtime, reference string) (string, bool) {
+	if !ValidReference(reference) {
 		return "", false
 	}
-	return "docker pull " + reference, true
+	return runtime.CLI() + " pull " + reference, true
 }
+
+// SaveCommand is the command line that writes an image to a tar archive at path
+// on the server, for the user to run in their own terminal: an archive can be
+// gigabytes, and the user may want to watch or stop it. A leading ~/ is left for
+// the shell to expand; path is otherwise quoted, and a path that could end the
+// line early is refused.
+func SaveCommand(runtime Runtime, reference, path string) (string, bool) {
+	if !ValidReference(reference) || !ValidSavePath(path) {
+		return "", false
+	}
+	target := quoteContainerArgument(path)
+	if rest, ok := strings.CutPrefix(path, "~/"); ok {
+		target = "~/" + quoteContainerArgument(rest)
+	}
+	return runtime.CLI() + " save -o " + target + " " + reference, true
+}
+
+// ValidSavePath reports whether path can name the archive: a file, not the home
+// directory itself, with no control characters, which the terminal would act on.
+func ValidSavePath(path string) bool {
+	if path == "" || path == "~" || strings.HasSuffix(path, "/") || strings.HasPrefix(path, "-") {
+		return false
+	}
+	for _, r := range path {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// SaveFileName is the archive name offered for an image: its reference with the
+// characters a file name should not carry replaced.
+func SaveFileName(reference string) string {
+	name := strings.NewReplacer("/", "-", ":", "-", "@", "-").Replace(reference)
+	return name + ".tar"
+}
+
+// ValidReference reports whether reference is acceptable as an image reference.
+func ValidReference(reference string) bool { return referencePattern.MatchString(reference) }
 
 // CreateResource creates an empty volume or a network (the default bridge
 // driver) with the given name. Docker refuses a name in use; its one-line

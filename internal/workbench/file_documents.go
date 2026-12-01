@@ -157,7 +157,7 @@ func (state *State) openFileWindow(view *sftpView, location string, local bool) 
 	if state.fileWindows.documents == nil {
 		state.fileWindows.documents = make(map[string]*fileDocument)
 	}
-	name := path.Base(location)
+	name := view.displayFilename(path.Base(location))
 	source := session.Title + " · " + session.Address
 	if local {
 		name = filepath.Base(location)
@@ -180,7 +180,7 @@ func (state *State) openFileWindow(view *sftpView, location string, local bool) 
 		state.fileOpenNotice(view.detached, state.messages.FileWindow.CannotOpen, state.messages.SFTPUnavailable, components.ToastError)
 		return
 	}
-	d.openRemoteWorker(view.openFiles)
+	d.openRemoteWorker(view.acquireFiles())
 	if !d.worker.OpenDocument(location, d.previewLimitBytes()) {
 		delete(state.fileWindows.documents, key)
 		d.worker.Close()
@@ -1017,6 +1017,29 @@ func (state *State) closeFileWindows() {
 // ConfirmDocumentClose serializes dirty-document confirmation before closing a
 // source window or quitting. Cancel leaves the application and edits alive.
 func (state *State) ConfirmDocumentClose(allow func()) bool {
+	if state.appAccessBlocked() {
+		dirty := state.hasUnsavedNotes()
+		for _, d := range state.fileWindows.documents {
+			if d != nil && (d.dirty() || d.busy) {
+				dirty = true
+				break
+			}
+		}
+		if !dirty {
+			return false
+		}
+		state.lockUI.error = state.messages.AppLock.UnlockToReview
+		if state.options.Raise != nil {
+			state.options.Raise()
+		}
+		state.afterProfileUnlock = func() {
+			if !state.ConfirmDocumentClose(allow) {
+				allow()
+			}
+		}
+		state.invalidateWindow()
+		return true
+	}
 	if state.confirmNoteClose(func() {
 		if !state.ConfirmDocumentClose(allow) {
 			allow()

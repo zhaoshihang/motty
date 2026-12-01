@@ -615,8 +615,9 @@ func (w *sftpWindow) setDirectoryTreeChildren(tree *sftpDirectoryTree, local boo
 		key := directoryTreePathKey(local, location)
 		child := existing[key]
 		if child == nil {
-			child = &sftpTreeNode{path: location, name: entry.Name}
+			child = &sftpTreeNode{path: location}
 		}
+		child.name = w.folder(local).displayFilename(entry.Name)
 		tree.nodes[key] = child
 		children = append(children, child)
 		retained[key] = struct{}{}
@@ -696,10 +697,11 @@ func (w *sftpWindow) acceptDirectoryTreeResult(result sftpclient.Result) bool {
 		node.err = result.Err.Error()
 		delete(tree.requests, result.ListID)
 	} else {
-		w.setDirectoryTreeChildren(tree, false, node, result.Entries, len(result.Entries) > maxDirectoryTreeChildren)
-		if !result.LinksPending || result.FollowUp {
-			delete(tree.requests, result.ListID)
+		if result.LinksPending && !result.FollowUp {
+			return true
 		}
+		w.setDirectoryTreeChildren(tree, false, node, result.Entries, len(result.Entries) > maxDirectoryTreeChildren)
+		delete(tree.requests, result.ListID)
 		w.syncDirectoryTreeAfterBackgroundLoad(false)
 	}
 	w.loadExpandedDirectoryTree(false)

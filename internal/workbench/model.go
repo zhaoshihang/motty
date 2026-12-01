@@ -9,6 +9,7 @@ import (
 	"motty/internal/sshbrowser"
 	"motty/internal/sshconfig"
 	"motty/internal/sshconn"
+	"motty/internal/term"
 )
 
 // Host is one saved destination: an SSH server unless Protocol says otherwise. CatalogID is stable across restarts and
@@ -19,6 +20,7 @@ type Host struct {
 	Label     string
 	Group     string
 	Tags      string
+	Notes     string
 	Icon      hostIcon
 	Color     string // optional #RRGGBB connection accent
 	Address   string
@@ -33,6 +35,15 @@ type Host struct {
 	// carries the terminal over UDP. It is meaningful only for protocolSSH.
 	Terminal hostTerminal
 	Line     serial.Settings
+	// Backspace is the byte the Backspace key sends: DEL, or Ctrl+H for a
+	// console whose line editor erases on BS alone, or an SSH server that
+	// expects BS. It is also the pty's erase character for an SSH host.
+	// Meaningful only where hostAsksBackspace says the host has the choice.
+	Backspace backspaceKey
+	// A WSL host uses Address for its distribution and User for the Linux
+	// account. Both may be empty to use WSL's defaults.
+	WSLDirectory string
+	WSLNoGUI     bool
 	// Algo, when set, replaces the default SSH algorithms for this host. Nil is
 	// the default, so a host that never asked costs one pointer.
 	Algo *hostAlgo
@@ -62,6 +73,18 @@ type Host struct {
 	// It is how a gateway that permits only an interactive login is reached,
 	// and is learned from the server that refuses the first probe.
 	InteractiveOnly bool
+	// ProbesAnswered records that this host's server has run one of the
+	// client's command probes, so it permits command sessions. It is what tells
+	// a connection that ended during a probe on a poor link from a gateway that
+	// refuses probes, and keeps the first from being saved as InteractiveOnly.
+	// It is learned from connections, not set in the host form.
+	ProbesAnswered bool
+	// DeviceConsole says this host's interactive session is a network device's
+	// command line, not a shell: commands typed for the user go in as they are
+	// and end at the device's prompt, with no exit status. A device takes
+	// nothing beside its CLI, so it is also kept to the interactive session
+	// (see interactiveOnly).
+	DeviceConsole bool
 	// NoHistory keeps what is typed in this host's terminals out of the command
 	// history, whatever the global switch says.
 	NoHistory bool
@@ -105,7 +128,12 @@ type Host struct {
 	// the clipboard is shared with the remote desktop. Console is an RDP host's:
 	// it asks Windows for its console (administrative) session instead of a new
 	// one. NoAudio is an RDP host's too: the server is asked for no audio, and
-	// this computer opens no output device for the session. StandardSecurity is
+	// this computer opens no output device for the session. Microphone is an
+	// RDP host's too: this computer's default microphone is redirected to the
+	// server when a remote application records. AllMonitors is an RDP host's
+	// too: a fullscreen session covers every monitor of this computer, as
+	// the Windows client's "Use all my monitors" does, when the server accepts
+	// several monitors. StandardSecurity is
 	// an RDP host's as well: the connection uses Standard RDP Security alone,
 	// with no TLS or NLA, for a server that requires it. LegacyTLS is an RDP
 	// host's too: the TLS offer includes the RSA key exchange suites (AES-CBC
@@ -116,6 +144,8 @@ type Host struct {
 	Clipboard        bool
 	Console          bool
 	NoAudio          bool
+	Microphone       bool
+	AllMonitors      bool
 	StandardSecurity bool
 	LegacyTLS        bool
 	Chromeless       bool
@@ -128,6 +158,11 @@ type Host struct {
 	ColorDepth        int
 	PreferredEncoding desktop.Encoding
 	Effects           *desktop.Effects
+	// DesktopWidth and DesktopHeight are the remote resolution an RDP host asks
+	// for; zero lets the desktop follow the pane.
+	DesktopWidth, DesktopHeight int
+	// DesktopScale is the interface scale an RDP host asks the server for.
+	DesktopScale desktopScale
 
 	// localShell is the shell a local terminal was opened with: a program path,
 	// or a WSL distribution as localshell.WSLShell names it. Empty starts the
@@ -138,31 +173,79 @@ type Host struct {
 	// target is how the address column shows the destination: the host name,
 	// plus the port when it is not the default. Built once, not per paint.
 	target string
+	// notesTip and notesTipSource cache the truncated hover tooltip of Notes so
+	// warm host-catalog paints perform no allocations. Built in finish.
+	notesTipSource string
+	notesTip       string
 }
 
 type reuseHostPolicy struct {
 	line             serial.Settings
+	backspace        backspaceKey
 	encoding         string
 	user             string
 	localShell       string
+	wslDirectory     string
+	wslNoGUI         bool
+	wslCommand       string
 	viaSSH           bool
 	clipboard        bool
 	console          bool
 	noAudio          bool
+	microphone       bool
+	allMonitors      bool
 	standardSecurity bool
 	legacyTLS        bool
 	interactiveOnly  bool
+	deviceConsole    bool
 	colorDepth       int
 	desktopEncoding  desktop.Encoding
 	effects          desktop.Effects
+	desktopWidth     int
+	desktopHeight    int
+	desktopScale     desktopScale
 }
 
 func reusePolicyFor(host Host) reuseHostPolicy {
-	return reuseHostPolicy{line: host.Line, encoding: host.Encoding, user: host.User,
+	policy := reuseHostPolicy{line: host.Line, backspace: host.Backspace, encoding: host.Encoding, user: host.User,
 		localShell: host.localShell, viaSSH: host.ViaSSH, clipboard: host.Clipboard,
-		console: host.Console, noAudio: host.NoAudio, standardSecurity: host.StandardSecurity,
-		legacyTLS: host.LegacyTLS, interactiveOnly: host.InteractiveOnly,
-		colorDepth: host.ColorDepth, desktopEncoding: host.PreferredEncoding, effects: host.desktopEffects()}
+		console: host.Console, noAudio: host.NoAudio, microphone: host.Microphone, allMonitors: host.AllMonitors, standardSecurity: host.StandardSecurity,
+		legacyTLS: host.LegacyTLS, interactiveOnly: host.InteractiveOnly, deviceConsole: host.DeviceConsole,
+		colorDepth: host.ColorDepth, desktopEncoding: host.PreferredEncoding, effects: host.desktopEffects(),
+		desktopWidth: host.DesktopWidth, desktopHeight: host.DesktopHeight, desktopScale: host.DesktopScale}
+	if host.isWSL() {
+		policy.wslDirectory, policy.wslNoGUI, policy.wslCommand = host.WSLDirectory, host.WSLNoGUI, host.LoginCommand
+	}
+	return policy
+}
+
+// hostAsksBackspace reports whether the form lets a host of the protocol and
+// terminal choose its Backspace key. A serial line and Telnet have no handshake
+// for the erase character, so a console whose line editor erases on BS alone
+// needs the choice made per host. An SSH host has the choice too, for a server
+// whose terminals erase with Ctrl+H; a mosh terminal runs on mosh-server, not on
+// the SSH pty, so it has none.
+func hostAsksBackspace(protocol hostProtocol, terminal hostTerminal) bool {
+	if protocol == protocolSSH {
+		return terminal != terminalMosh
+	}
+	return protocol == protocolSerial || protocol == protocolTelnet
+}
+
+// backspaceKey is the byte such a host's Backspace key sends: DEL, the
+// terminal's own, or Ctrl+H.
+type backspaceKey uint8
+
+const (
+	backspaceDEL backspaceKey = iota
+	backspaceCtrlH
+)
+
+func (key backspaceKey) byte() byte {
+	if key == backspaceCtrlH {
+		return term.CtrlHByte
+	}
+	return term.DeleteByte
 }
 
 // desktopEffects is the effects an RDP host asks for: its own, or the defaults.
@@ -183,6 +266,12 @@ func (host *Host) finish() {
 		host.CatalogID = catalogIDFor(*host)
 	}
 	host.target = hostTarget(*host)
+	if host.Notes == "" {
+		host.notesTipSource, host.notesTip = "", ""
+		return
+	}
+	host.notesTipSource = host.Notes
+	host.notesTip = truncateHostNotesTooltip(normalizeHostNotes(host.Notes))
 }
 
 // Session is one terminal tab. Transport and terminal state stay separate from
@@ -251,15 +340,18 @@ type Session struct {
 	// interactive session sent no command probes and carries TCP keepalive, so
 	// another tab may not borrow it after the host is edited (see shareFrom).
 	interactiveOnly bool
-	sshOptions      *sshconfig.ConnectionOptions
-	endpoint        sshconn.Endpoint
-	role            sshconn.EndpointRole
-	conn            Connection
-	browser         *sshbrowser.Browser
-	sudoCommands    bool
-	sudoPassword    string
-	recordRecent    bool // this user dial may update its recent success once
-	shared          bool // conn is a tab on another tab's connection
+	// deviceConsole is the device CLI setting it was dialed with: the transport
+	// reports each shell it opens as a device console or not.
+	deviceConsole bool
+	sshOptions    *sshconfig.ConnectionOptions
+	endpoint      sshconn.Endpoint
+	role          sshconn.EndpointRole
+	conn          Connection
+	browser       *sshbrowser.Browser
+	sudoCommands  bool
+	sudoPassword  string
+	recordRecent  bool // this user dial may update its recent success once
+	shared        bool // conn is a tab on another tab's connection
 	// An interactive remote command for this tab only; it is not persisted as a host setting.
 	containerCommand string
 	// avoidShare makes the next connection a fresh one: the server refused one
@@ -369,6 +461,9 @@ type Session struct {
 	reconnectText      string
 	reconnectSecond    int64
 	connectionStory    []connectionEvent
+	// lastTransferTrace is how the newest file transfer of this tab went, frame
+	// by frame, kept for the connection log and the diagnostics report.
+	lastTransferTrace []string
 
 	// logRecordID is the stable identifier of this tab's row in the session
 	// journal. It is a random value, not the integer session ID: a tab keeps it

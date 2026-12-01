@@ -1,9 +1,6 @@
 package workbench
 
 import (
-	"strconv"
-	"strings"
-
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
@@ -18,31 +15,33 @@ const (
 func (state *State) declareTransferCenter(c ui.C) {
 	center := &state.transfers
 	center.details.beginPaint()
+	state.updateTransferHover(c.Canvas())
+	if center.hoverOpen {
+		state.declareTransferHover(c)
+	}
+	if view := state.transferConflictView(); view != nil && view.detached == nil {
+		defer state.declareTransferConflict(c, view)
+	}
 	if !center.open || !state.transferCenterAvailable() {
 		return
 	}
 	center.handlers(state)
 	viewport := c.Bounds()
 	anchor := center.anchor
-	width, preferredHeight := max(0, min(1180, viewport.Width-24)), float32(760)
+	if anchor.Width <= 0 {
+		anchor = gfx.Rect{X: max(viewport.Width-16, 0), Y: windowBarHeight, Width: 1, Height: 1}
+	}
+	width, preferredHeight := max(0, min(760, viewport.Width-24)), center.preferredHeight()
 	roomArea, margin := viewport, transferCenterGap
 	if center.compact {
 		area := state.transferCenterArea()
-		anchor = gfx.Rect{
-			X: area.X + area.Width - transferCenterInset - 1, Y: area.Y + transferCenterInset,
-			Width: 1, Height: 1,
-		}
-		width, preferredHeight = max(0, min(360, area.Width-2*transferCenterInset)), 148
-		if center.active == 0 {
-			preferredHeight = 108
-		}
+		anchor.X, anchor.Width = area.X+area.Width-transferCenterInset-1, 1
+		width, preferredHeight = max(0, min(360, area.Width-2*transferCenterInset)), center.compactPreferredHeight()
 		roomArea, margin = area, transferCenterInset
-	} else if anchor.Width <= 0 {
-		anchor = gfx.Rect{X: max(viewport.Width-16, 0), Y: windowBarHeight, Width: 1, Height: 1}
 	}
 	padding := c.Theme().Metrics.PadSurface
-	// Only the compact notice hangs from the terminal content. The full center
-	// keeps its toolbar anchor and original viewport sizing.
+	// Both sizes use the toolbar's vertical anchor and gap. The compact card
+	// keeps its right edge and available height within the workspace.
 	room := roomArea.Y + roomArea.Height - margin - anchor.Y - anchor.Height - transferCenterGap
 	side := components.PopoverBottom
 	if above := anchor.Y - transferCenterGap - (roomArea.Y + margin); room < preferredHeight+2*padding && above > room {
@@ -61,7 +60,7 @@ func (state *State) declareTransferCenter(c ui.C) {
 	} else {
 		spec.InitialFocusID = hitTransfersList
 	}
-	if ui.PopoverWith(c, origin, &center.open, spec, body) {
+	if ui.Popover(c, origin, &center.open, spec, body) {
 		center.close()
 		return
 	}
@@ -70,7 +69,27 @@ func (state *State) declareTransferCenter(c ui.C) {
 	}
 }
 
-// transferCenterArea is the content rectangle the progress notice floats in.
+// Size the history to its visible rows, reserving room for filters and recovery.
+// A long history scrolls within the capped popover.
+func (center *transferCenter) preferredHeight() float32 {
+	height := float32(30 + 58 + 34 + 30 + 5*10)
+	if center.retryCount > 0 || center.conflictCount > 0 {
+		height += 29 + 10
+	}
+	return min(540, height+max(76, float32(len(center.rows))*transferRowHeight))
+}
+
+// compactPreferredHeight shows at most three tasks. The list keeps every record
+// and scrolls when there are more, so the notice never grows with the history.
+func (center *transferCenter) compactPreferredHeight() float32 {
+	visible := min(len(center.compactRows), compactTransferVisibleRows)
+	if visible == 0 {
+		return 108
+	}
+	return 86 + float32(visible)*compactTransferRowHeight
+}
+
+// transferCenterArea bounds the progress notice's width, right edge and bottom.
 // On the terminal page it excludes the pane header, side panels and assistant;
 // file-manager tabs and section pages use their own visible content instead.
 func (state *State) transferCenterArea() gfx.Rect {
@@ -90,50 +109,84 @@ func (state *State) transferCenterArea() gfx.Rect {
 	return area
 }
 
-// declareTransferCompact keeps a queued transfer visible without covering the
-// workspace with the full history. The body is one button; closing and expanding
-// stay separate so the card remains usable with the keyboard.
+// declareTransferHover reuses the compact card's rows and scrolling, but keeps
+// its own open state and dismissal policy. A rect-backed Slot lets the preview
+// follow the hand-painted side and bottom tools as well as the top bar's boxes.
+func (state *State) declareTransferHover(c ui.C) {
+	center, m := &state.transfers, state.messages.Transfers
+	area := state.transferCenterArea()
+	anchor := center.anchor
+	if area.Width <= 0 || area.Height <= 0 || anchor.Width <= 0 || anchor.Height <= 0 {
+		center.closeHover()
+		return
+	}
+	padding := c.Theme().Metrics.PadSurface
+	width := max(0, min(360, area.Width-2*transferCenterInset))
+	height := center.compactPreferredHeight()
+	side, align := components.PopoverBottom, ui.End
+	room := area.Y + area.Height - transferCenterInset - anchor.Y - anchor.Height - transferCenterGap
+	switch {
+	case toolbarDockVertical(center.anchorZone):
+		align = ui.Center
+		room = area.Height - 2*transferCenterInset
+		if toolbarDockLeft(center.anchorZone) {
+			side = components.PopoverRight
+			width = min(width, max(0, area.X+area.Width-transferCenterInset-anchor.X-anchor.Width-transferCenterGap))
+		} else {
+			side = components.PopoverLeft
+			width = min(width, max(0, anchor.X-transferCenterGap-area.X-transferCenterInset))
+		}
+	case toolbarDockAtBottom(center.anchorZone):
+		side = components.PopoverTop
+		room = anchor.Y - transferCenterGap - area.Y - transferCenterInset
+		if center.anchorZone == toolbarDockBottom {
+			align = ui.Start
+		}
+	}
+	height = max(0, min(height, room-2*padding))
+	if width <= 0 || height <= 0 {
+		center.closeHover()
+		return
+	}
+	origin := ui.Slot(c).Absolute().Left(anchor.X).Top(anchor.Y).Width(anchor.Width).Height(anchor.Height)
+	// Viva keeps popovers inside the window; this preview belongs to the visible
+	// workspace instead. Shift its cross-axis before Viva's final window clamp so
+	// a side or bottom toolbar cannot pull it over a panel or the pane header.
+	outerHeight := height + 2*padding
+	cross, natural, roomForCross, crossOrigin := anchor.X, anchor.X, area.Width-2*transferCenterInset-width, area.X+transferCenterInset
+	switch align {
+	case ui.End:
+		natural = anchor.X + anchor.Width - width
+	case ui.Center:
+		natural = anchor.X + (anchor.Width-width)/2
+	}
+	cross = natural
+	if toolbarDockVertical(center.anchorZone) {
+		natural = anchor.Y + (anchor.Height-outerHeight)/2
+		cross, crossOrigin = natural, area.Y+transferCenterInset
+		roomForCross = area.Height - 2*transferCenterInset - outerHeight
+	}
+	cross = min(max(cross, crossOrigin), crossOrigin+max(roomForCross, 0))
+	shift := cross - natural
+	spec := ui.PopoverSpec{
+		Scope: hitTransfersScope, Side: side, Align: align, Offset: transferCenterGap,
+		Width: width, Margin: transferCenterInset, NoDismiss: true, AlignOffset: shift,
+	}
+	if ui.Popover(c, origin, &center.hoverOpen, spec, func() {
+		ui.Column(c).FillWidth().Height(height).
+			HitWith(hitTransfersHoverCard, m.Title, gfx.HitOptions{Role: gfx.RoleGroup, SkipFocus: true}).
+			HitOutset(padding, padding, padding, padding).Children(func() {
+			state.declareTransferCompact(c, height)
+		})
+	}) {
+		center.closeHover()
+	}
+}
+
+// declareTransferCompact keeps transfers visible without opening the full
+// history. Three rows fit in the notice; the list scrolls through every record.
 func (state *State) declareTransferCompact(c ui.C, height float32) {
 	center, m, pal := &state.transfers, state.messages.Transfers, state.pal
-	overview := center.overview
-	status, detail, ink := center.summary, overview.amount, pal.text
-	if center.active == 0 {
-		status, detail = m.Idle, ""
-		outcomes := []struct {
-			label string
-			count int
-		}{
-			{m.Failed, center.failed},
-			{m.Interrupted, center.interrupted},
-			{m.Canceled, center.canceled},
-			{m.Completed, center.completed},
-		}
-		parts := make([]string, 0, len(outcomes))
-		for _, outcome := range outcomes {
-			if outcome.count > 0 {
-				parts = append(parts, outcome.label+" · "+strconv.Itoa(outcome.count))
-			}
-		}
-		known := center.failed + center.interrupted + center.canceled + center.completed
-		if known < center.ended {
-			parts = append(parts, m.Ended+" · "+strconv.Itoa(center.ended-known))
-		}
-		if len(parts) > 0 {
-			status = strings.Join(parts, " · ")
-		}
-		switch {
-		case center.failed > 0:
-			ink = pal.danger
-		case center.interrupted > 0:
-			ink = pal.warning
-		case center.completed > 0:
-			ink = pal.success
-		case center.canceled > 0:
-			ink = pal.muted
-		}
-	} else if detail == "" {
-		detail = overview.title
-	}
 	padding := c.Theme().Metrics.PadSurface
 	center.list = gfx.Rect{}
 	ui.Column(c).FillWidth().Height(height).Gap(8).Children(func() {
@@ -143,28 +196,25 @@ func (state *State) declareTransferCompact(c ui.C, height float32) {
 			ui.Spacer(c)
 			state.declareIconButton(c, hitTransfersClose, iconClose, m.Close, false, iconButtonQuiet).Size(26, 26)
 		})
-		ui.Column(c).FillWidth().Grow(1).MinHeight(0).Pad(10).Gap(6).Radius(radius.surface).
-			Border(1, pal.line).Background(withAlpha(pal.surfaceHot, 0.28)).
-			Hover(ui.Look{}.Background(withAlpha(pal.surfaceHot, 0.5).Over(pal.surface))).
-			Focus(ui.Look{}.Ring(1.5, pal.accent)).
+		ui.Column(c).FillWidth().Grow(1).MinHeight(0).Pad(8).Gap(4).Radius(radius.surface).
+			Border(1, pal.line).Background(withAlpha(pal.surfaceHot, 0.28)).Children(func() {
+			if len(center.compactRows) == 0 {
+				ui.Text(c, m.Empty).FontSize(metrics.FontSizeS).Color(pal.muted).Ellipsis().FillWidth()
+				return
+			}
+			list := ui.List(c, &center.compactListState, len(center.compactRows), state.declareTransferCompactRow).
+				Grow(1).MinHeight(0).FillWidth().Label(m.Title).ScrollbarSize(compactTransferScrollbar).
+				HitWith(hitTransfersCompactList, m.Title, gfx.HitOptions{Role: gfx.RoleGroup})
+			// The track shows only when there is more to scroll to.
+			if center.compactScrolls() {
+				_ = list.AlwaysScrollbars()
+			}
+		})
+		ui.Row(c).Height(26).Shrink(0).FillWidth().Gap(4).Items(ui.Center).
+			Radius(radius.control).Focus(ui.Look{}.Ring(1.5, pal.focus)).
 			HitWith(hitTransfersExpand, m.Details, gfx.HitOptions{Role: gfx.RoleButton, Hint: m.Details}).Children(func() {
-			ui.Row(c).Height(22).Shrink(0).FillWidth().Gap(6).Items(ui.Center).Children(func() {
-				ui.Text(c, status).FontSize(metrics.FontSizeM).Weight(gfx.WeightSemibold).Color(ink).Grow(1).MinWidth(0).Ellipsis()
-				if overview.amount != "" && center.active > 0 {
-					ui.Text(c, overview.percent).FontSize(metrics.FontSizeM).Weight(gfx.WeightBold).Color(ink).Shrink(0)
-				}
-			})
-			if detail != "" {
-				ui.Text(c, detail).FontSize(metrics.FontSizeS).Color(pal.muted).Ellipsis().FillWidth()
-			}
-			if overview.amount != "" && center.active > 0 {
-				state.declareTransferProgress(c, overview.fraction, 6, 40)
-			}
-			ui.Spacer(c)
-			ui.Row(c).Height(18).Shrink(0).FillWidth().Gap(4).Items(ui.Center).Children(func() {
-				ui.Text(c, m.Details).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(pal.muted).Grow(1)
-				ui.Icon(c, lucideIcons[iconChevronRight]).Size(14, 14).Color(pal.muted).Shrink(0)
-			})
+			ui.Text(c, m.Details).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(pal.muted).Grow(1)
+			ui.Icon(c, lucideIcons[iconChevronRight]).Size(14, 14).Color(pal.muted).Shrink(0)
 		})
 	}).DrawOver(func(d *ui.DrawContext) {
 		center.surface = gfx.Rect{X: d.Rect.X - padding, Y: d.Rect.Y - padding, Width: d.Rect.Width + 2*padding, Height: d.Rect.Height + 2*padding}
@@ -262,7 +312,7 @@ func (state *State) declareTransferTab(c ui.C, index int, label string) {
 	ui.Row(c).MinWidth(0).MaxWidth(126).Grow(1).Height(28).PadX(8).Gap(6).Center().
 		Radius(radius.control).Background(background).
 		Hover(ui.Look{}.Background(withAlpha(pal.surfaceHot, 0.22).Over(background))).
-		Focus(ui.Look{}.Ring(1.5, pal.accent)).
+		Focus(ui.Look{}.Ring(1.5, pal.focus)).
 		HitWith(hitTransfersFilter.At(index), label, gfx.HitOptions{
 			Role: gfx.RoleTab, Selected: selected, Value: center.groups[index].count,
 		}).Children(func() {
@@ -314,7 +364,7 @@ func (state *State) declareTransferFilters(c ui.C, width float32) {
 				center.details.dismiss()
 				state.describeTransferScope()
 			}
-			input := ui.TextFieldID(c, hitTransfersSearch, &center.search, m.Search, m.Search).
+			input := ui.TextField(c, &center.search, m.Search, m.Search, ui.WithID(hitTransfersSearch)).
 				Icon(lucideIcons[iconSearch]).FontSize(metrics.FontSizeS).Height(30).MinWidth(52).MaxWidth(340).Grow(5)
 			if input.Changed() {
 				state.updateTransferSearch()
@@ -363,7 +413,7 @@ func (state *State) declareTransferAction(c ui.C, id gfx.ID, icon uint8, label s
 		ink, fill, edge = pal.faint, withAlpha(fill, fill.Alpha*0.45), withAlpha(edge, edge.Alpha*0.45)
 	}
 	ui.ButtonBase(c, label).Height(29).Shrink(0).PadX(8).Gap(6).Radius(radius.control).Background(fill).Border(1, edge).
-		Hover(ui.Look{}.Background(withAlpha(pal.surfaceHot, 0.4).Over(fill))).Focus(ui.Look{}.Ring(1.5, pal.accent)).
+		Hover(ui.Look{}.Background(withAlpha(pal.surfaceHot, 0.4).Over(fill))).Focus(ui.Look{}.Ring(1.5, pal.focus)).
 		HitWith(id, label, gfx.HitOptions{Role: gfx.RoleButton, Hint: label, Disabled: disabled}).Children(func() {
 		ui.Icon(c, lucideIcons[icon]).Size(14, 14).Color(ink)
 		ui.Text(c, label).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(ink)

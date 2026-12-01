@@ -124,7 +124,7 @@ func (state *State) declareRemoteRefreshControls(c ui.C) {
 	auto := ui.Control(c, state.remoteAutoAccessibleLabel(), &view.autoHandlers).
 		Size(134, remoteToolbarHeight).Shrink(0).MarginLeft(8).Draw(view.autoDraw)
 	ui.Menu(c, auto, &view.auto.open, view.autoMenu)
-	if session, ok := state.remoteSession(); ok && session.host.System != sshconn.SystemWindows {
+	if session, ok := state.remoteSession(); ok && commandSystem(session) != sshconn.SystemWindows && !session.isLocal() {
 		label := state.messages.SudoCommandsEnable
 		if session.sudoCommands {
 			label = state.messages.SudoCommandsDisable
@@ -148,7 +148,7 @@ func (state *State) declareRemoteToolsSearch(c ui.C) {
 	}
 	query := search.queryEditor().String()
 	ui.Column(c).Height(remoteSearchHeight).Shrink(0).MarginSides(8, 0, 0, 0).Children(func() {
-		field := ui.TextFieldID(c, hitRemoteSearch, &search.field, m.RemoteSearch, m.RemoteSearchPlaceholder).
+		field := ui.TextField(c, &search.field, m.RemoteSearch, m.RemoteSearchPlaceholder, ui.WithID(hitRemoteSearch)).
 			Height(32).FillWidth().Shrink(0).Icon(lucideIcons[iconSearch]).NavigationKeys()
 		if query != "" {
 			field = field.Action(lucideIcons[iconClose], m.RemoteSearchClear)
@@ -188,7 +188,7 @@ func (state *State) declareRemoteToolsStatus(c ui.C, tab remoteTab) {
 	if view.loading && len(view.rows) == 0 && !missingDocker {
 		status = ""
 	}
-	if missingDocker && !view.loading {
+	if missingDocker && !view.loading || state.remoteStatusInPlaceholder(tab) {
 		status = ""
 	}
 	color := pal.muted

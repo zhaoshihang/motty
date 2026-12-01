@@ -82,7 +82,7 @@ func (state *State) declareKnownHostsWorkspace(c ui.C) {
 				view.searchField.Bind(&view.search)
 				view.searchBound = true
 			}
-			ui.TextFieldID(c, hitKnownHostsSearch, &view.searchField, messages.NavSearch, messages.KnownHostsSearchPlaceholder).
+			ui.TextField(c, &view.searchField, messages.NavSearch, messages.KnownHostsSearchPlaceholder, ui.WithID(hitKnownHostsSearch)).
 				Icon(lucideIcons[iconSearch]).Grow(1).MaxWidth(470).MinWidth(searchLeast).Height(40)
 			ui.Spacer(c)
 			layout.refresh = state.declareButtonSized(c, hitKnownHostsRefresh, messages.KnownHostsRefresh, refreshIcon, false, false, true, toolbarFont, condensed).Size(refreshWidth, toolbarHeight)
@@ -255,7 +255,9 @@ func (state *State) declareKnownHostsDialog(c ui.C) {
 		ui.Column(c).Fill().Gap(8).Children(func() {
 			ui.Text(c, messages.KnownHostsVerifyWarning).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(state.pal.muted).LineHeight(24)
 			if view.dialogError != "" {
-				ui.Text(c, view.dialogError).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(state.pal.danger).LineHeight(38)
+				ui.TextSelectionArea(c, &view.dialogErrorSelection).Children(func() {
+					ui.Text(c, view.dialogError).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(state.pal.danger).LineHeight(38)
+				})
 			}
 		})
 	})

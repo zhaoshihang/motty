@@ -20,7 +20,7 @@ const (
 	MaxPaneRatio        = float32(0.85)
 	DefaultContextWidth = float32(340)
 	MinContextWidth     = float32(280)
-	MaxContextWidth     = float32(480)
+	MaxContextWidth     = float32(640)
 	DefaultMonitorWidth = float32(320)
 	MinMonitorWidth     = float32(280)
 	MaxMonitorWidth     = float32(640)
@@ -37,8 +37,9 @@ const (
 	ContextSessionDetails
 )
 
-// ContextSide is the edge at which a workspace's context panel is docked.
-// The zero value preserves the original left-docked layout.
+// ContextSide is an edge a panel docks at. A workspace no longer keeps one:
+// the application docks each panel at the side of the tool that opens it, and
+// ContextStateDTO only reads the sides older files kept.
 type ContextSide uint8
 
 const (
@@ -51,11 +52,9 @@ const (
 type ContextState struct {
 	MonitorOpen  bool    // independent monitor, alongside the shared context panel
 	MonitorWidth float32 // zero uses DefaultMonitorWidth
-	MonitorLeft  bool    // false preserves the original right-docked monitor
 	Kind         ContextKind
 	Open         bool
 	Width        float32
-	Side         ContextSide
 }
 
 var (
@@ -585,7 +584,7 @@ func normalizeContext(context ContextState) ContextState {
 }
 
 func validateContext(context ContextState) error {
-	if context.Kind > ContextSessionDetails || context.Side > ContextRight || context.Open && context.Kind == ContextNone ||
+	if context.Kind > ContextSessionDetails || context.Open && context.Kind == ContextNone ||
 		context.Width != context.Width || context.Width != 0 && (context.Width < MinContextWidth || context.Width > MaxContextWidth) {
 		return ErrInvalidLayout
 	}

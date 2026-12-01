@@ -13,6 +13,7 @@ import (
 
 	"motty/internal/charset"
 	"motty/internal/desktop"
+	"motty/internal/localshell"
 	"motty/internal/serial"
 	"motty/internal/sftpclient"
 	"motty/internal/sshconfig"
@@ -32,6 +33,7 @@ const (
 	protocolSerial
 	protocolVNC
 	protocolRDP
+	protocolWSL
 )
 
 // hostTerminal is how an SSH host's interactive session is carried. Mosh is
@@ -55,6 +57,14 @@ const (
 
 // isSSH reports whether the host is reached over SSH.
 func (host Host) isSSH() bool { return host.Protocol == protocolSSH }
+
+// interactiveOnly reports whether the host is kept to its interactive session:
+// by its own switch, or because that session is a device CLI.
+func (host Host) interactiveOnly() bool { return host.InteractiveOnly || host.DeviceConsole }
+
+func (host Host) isWSL() bool { return host.Protocol == protocolWSL }
+
+func (host Host) isLocal() bool { return host.ID == localHostID || host.isWSL() }
 
 // mosh reports whether this SSH host's interactive terminal runs over mosh.
 // The SSH connection is used only for the bootstrap; the session has no SSH
@@ -92,6 +102,8 @@ func (host Host) defaultPort() uint16 {
 		return defaultVNCPort
 	case protocolRDP:
 		return defaultRDPPort
+	case protocolWSL:
+		return 0
 	}
 	return defaultPort
 }
@@ -134,7 +146,9 @@ func (session *Session) canBrowseFiles() bool {
 // in a host catalog. Fields a protocol does not use stay empty, and a file
 // without any of them describes an SSH host as before.
 type savedTransport struct {
-	Protocol string `json:"protocol,omitempty"` // "telnet", "serial", "vnc" or "rdp"
+	Protocol     string `json:"protocol,omitempty"` // "telnet", "serial", "vnc", "rdp" or "wsl"
+	WSLDirectory string `json:"wsl_directory,omitempty"`
+	WSLNoGUI     bool   `json:"wsl_no_gui,omitempty"`
 	// Terminal is "mosh" for an SSH host whose interactive session runs over
 	// mosh. Empty is SSH, and a file without it describes the host as before.
 	Terminal string `json:"terminal,omitempty"`
@@ -143,6 +157,10 @@ type savedTransport struct {
 	Encoding string `json:"encoding,omitempty"`
 	Line     string `json:"line,omitempty"` // serial: "115200 8N1"
 	Flow     string `json:"flow,omitempty"` // serial: "rtscts" or "xonxoff"
+	// Backspace is "ctrl-h" for a serial, Telnet or SSH host whose Backspace
+	// key sends BS instead of DEL; empty (or missing) sends DEL, as a host that
+	// never chose one always did.
+	Backspace string `json:"backspace,omitempty"`
 	// Proxy is nil when this host inherits the global outbound proxy. An entry
 	// whose kind is "direct" explicitly bypasses it.
 	Proxy *savedOutboundProxy `json:"proxy,omitempty"`
@@ -175,6 +193,9 @@ type savedTransport struct {
 	// shell requests, the way a gateway that permits only an interactive login
 	// requires. A host that refused the client's probes is saved this way.
 	InteractiveOnly bool `json:"interactive_only,omitempty"`
+	// DeviceConsole is set for an SSH host whose session is a network device's
+	// command line rather than a shell.
+	DeviceConsole bool `json:"device_console,omitempty"`
 	// NoHistory is set for an SSH host whose commands are not remembered.
 	NoHistory bool `json:"no_history,omitempty"`
 	// LoginCommand is the command lines an SSH host types into its shell after login.
@@ -206,6 +227,8 @@ type savedTransport struct {
 	Clipboard        bool `json:"clipboard,omitempty"`
 	Console          bool `json:"console,omitempty"`
 	NoAudio          bool `json:"no_audio,omitempty"`
+	Microphone       bool `json:"microphone,omitempty"`
+	AllMonitors      bool `json:"all_monitors,omitempty"`
 	StandardSecurity bool `json:"standard_security,omitempty"`
 	LegacyTLS        bool `json:"legacy_tls,omitempty"`
 	Chromeless       bool `json:"chromeless,omitempty"`
@@ -215,6 +238,13 @@ type savedTransport struct {
 	ColorDepth      int              `json:"color_depth,omitempty"`
 	DesktopEncoding desktop.Encoding `json:"desktop_encoding,omitempty"`
 	Effects         *desktop.Effects `json:"effects,omitempty"`
+	// DesktopWidth and DesktopHeight are an RDP host's fixed remote resolution.
+	DesktopWidth  int `json:"desktop_width,omitempty"`
+	DesktopHeight int `json:"desktop_height,omitempty"`
+	// DesktopScale is an RDP host's remote interface scale: "display" to follow
+	// this computer's display, "100" for 100%, omitted for the default of the
+	// platform that opens it.
+	DesktopScale string `json:"desktop_scale,omitempty"`
 }
 
 func (host Host) transport() savedTransport {
@@ -237,6 +267,9 @@ func (host Host) transport() savedTransport {
 	switch host.Protocol {
 	case protocolTelnet:
 		transport.Protocol = "telnet"
+		if host.Backspace == backspaceCtrlH {
+			transport.Backspace = "ctrl-h"
+		}
 		return transport
 	case protocolVNC:
 		transport.Protocol, transport.ViaSSH, transport.Clipboard, transport.Chromeless = "vnc", host.ViaSSH, host.Clipboard, host.Chromeless
@@ -246,13 +279,23 @@ func (host Host) transport() savedTransport {
 		transport.Protocol, transport.ViaSSH, transport.Clipboard, transport.Chromeless = "rdp", host.ViaSSH, host.Clipboard, host.Chromeless
 		transport.Console = host.Console
 		transport.NoAudio = host.NoAudio
+		transport.Microphone = host.Microphone
+		transport.AllMonitors = host.AllMonitors
 		transport.StandardSecurity = host.StandardSecurity
 		transport.LegacyTLS = host.LegacyTLS
 		transport.ColorDepth = host.ColorDepth
 		transport.Effects = host.Effects
+		transport.DesktopWidth, transport.DesktopHeight = savedDesktopSize(host.DesktopWidth, host.DesktopHeight)
+		transport.DesktopScale = host.DesktopScale.saved()
 		return transport
+	case protocolWSL:
+		return savedTransport{Protocol: "wsl", WSLDirectory: host.WSLDirectory, WSLNoGUI: host.WSLNoGUI,
+			LoginCommand: host.LoginCommand, NoHistory: host.NoHistory}
 	case protocolSerial:
 		transport.Proxy, transport.Protocol, transport.Line = nil, "serial", host.Line.String()
+		if host.Backspace == backspaceCtrlH {
+			transport.Backspace = "ctrl-h"
+		}
 		switch host.Line.Flow {
 		case serial.FlowHardware:
 			transport.Flow = "rtscts"
@@ -264,13 +307,15 @@ func (host Host) transport() savedTransport {
 	mode, list := host.savedAlgo()
 	if host.mosh() {
 		transport.Terminal = "mosh"
+	} else if host.Backspace == backspaceCtrlH {
+		transport.Backspace = "ctrl-h"
 	}
 	transport.Algorithms, transport.AlgorithmList = mode, list
 	transport.Authentication, transport.Identity = host.Auth.saved(), host.Identity
 	transport.SSHOptions = host.SSHOptions.Clone()
 	transport.IdentitiesOnly = host.IdentitiesOnly
 	transport.ForwardX11, transport.AgentForward, transport.NoHistory, transport.Transfer = host.ForwardX11, host.AgentForward, host.NoHistory, host.savedTransfer()
-	transport.InteractiveOnly = host.InteractiveOnly
+	transport.InteractiveOnly, transport.DeviceConsole = host.InteractiveOnly, host.DeviceConsole
 	transport.LoginCommand = host.LoginCommand
 	transport.LoginCommandPolicy = host.savedLoginCommandPolicy()
 	transport.RemoteLogPaths = host.RemoteLogPaths
@@ -321,6 +366,7 @@ func (host *Host) applyTransport(transport savedTransport) bool {
 		host.ForwardX11 = transport.ForwardX11
 		host.AgentForward = transport.AgentForward
 		host.InteractiveOnly = transport.InteractiveOnly
+		host.DeviceConsole = transport.DeviceConsole
 		host.NoHistory = transport.NoHistory
 		host.LoginCommand = restoredLoginCommand(transport.LoginCommand)
 		host.applyLoginCommandPolicy(transport.LoginCommandPolicy)
@@ -330,20 +376,25 @@ func (host *Host) applyTransport(transport savedTransport) bool {
 			host.Terminal = terminalSSH
 		case "mosh":
 			// mosh-server needs a UTF-8 locale and a command session to start;
-			// X11, agent forwarding and an interactive-only gateway belong to
-			// an SSH session, not to a mosh one.
+			// X11, agent forwarding, an interactive-only gateway and a device
+			// CLI belong to an SSH session, not to a mosh one.
 			if host.Encoding != "" {
 				return false
 			}
 			host.Terminal = terminalMosh
 			host.ForwardX11, host.AgentForward = false, false
-			host.InteractiveOnly = false
+			host.InteractiveOnly, host.DeviceConsole = false, false
 		default:
 			return false
+		}
+		host.Backspace = backspaceDEL
+		if !host.mosh() {
+			host.Backspace = restoredBackspace(transport.Backspace)
 		}
 		return host.applyTransfer(transport.Transfer) && host.applyAlgo(transport.Algorithms, transport.AlgorithmList)
 	case "telnet":
 		host.Protocol, host.Credential = protocolTelnet, ""
+		host.Backspace = restoredBackspace(transport.Backspace)
 	case "vnc":
 		host.Protocol, host.ViaSSH, host.Clipboard, host.Chromeless = protocolVNC, transport.ViaSSH, transport.Clipboard, transport.Chromeless
 		host.ColorDepth, host.PreferredEncoding = vncColorDepth(transport.ColorDepth), transport.DesktopEncoding
@@ -354,10 +405,19 @@ func (host *Host) applyTransport(transport savedTransport) bool {
 		host.Protocol, host.ViaSSH, host.Clipboard, host.Chromeless = protocolRDP, transport.ViaSSH, transport.Clipboard, transport.Chromeless
 		host.Console = transport.Console
 		host.NoAudio = transport.NoAudio
+		host.Microphone = transport.Microphone
+		host.AllMonitors = transport.AllMonitors
 		host.StandardSecurity = transport.StandardSecurity
 		host.LegacyTLS = transport.LegacyTLS
 		host.ColorDepth = rdpColorDepth(transport.ColorDepth)
 		host.Effects = transport.Effects
+		host.DesktopWidth, host.DesktopHeight = savedDesktopSize(transport.DesktopWidth, transport.DesktopHeight)
+		host.DesktopScale = parseDesktopScale(transport.DesktopScale)
+	case "wsl":
+		host.Protocol = protocolWSL
+		host.WSLDirectory, host.WSLNoGUI = transport.WSLDirectory, transport.WSLNoGUI
+		host.LoginCommand, host.NoHistory = transport.LoginCommand, transport.NoHistory
+		return validWSLDirectory(host.WSLDirectory) && validSingleLineCommand(host.LoginCommand)
 	case "serial":
 		host.Proxy, host.Credential = nil, ""
 		flow := serial.FlowNone
@@ -372,15 +432,29 @@ func (host *Host) applyTransport(transport savedTransport) bool {
 			return false
 		}
 		host.Protocol, host.Line = protocolSerial, line
+		host.Backspace = restoredBackspace(transport.Backspace)
 	default:
 		return false
 	}
 	return true
 }
 
+// restoredBackspace reads the saved Backspace key. A missing value, or one
+// that names no choice, opens on the default, as the flow control does.
+func restoredBackspace(saved string) backspaceKey {
+	if saved == "ctrl-h" {
+		return backspaceCtrlH
+	}
+	return backspaceDEL
+}
+
 // validEndpoint reports whether address can name a destination of the protocol:
 // a host name for the network protocols, a device name for a serial port.
 func validEndpoint(protocol hostProtocol, address string) bool {
+	if protocol == protocolWSL {
+		_, valid := localshell.WSLDistro(localshell.WSLShell(address))
+		return address == "" || valid
+	}
 	if protocol != protocolSerial {
 		return validHost(address)
 	}
@@ -400,6 +474,9 @@ func validEndpoint(protocol hostProtocol, address string) bool {
 // terminal transport is part of an SSH destination: typing its SSH address must
 // not silently open the mosh host saved for it.
 func sameEndpoint(a Host, b Host) bool {
+	if a.isWSL() && b.isWSL() {
+		return strings.EqualFold(a.Address, b.Address) && a.User == b.User
+	}
 	if a.Protocol != b.Protocol || a.Terminal != b.Terminal || a.Address != b.Address {
 		return false
 	}
@@ -586,6 +663,11 @@ func lineText(line serial.Settings) string {
 // with its scheme, since a bare name reads as SSH, and a serial port with its line.
 func hostTarget(host Host) string {
 	switch host.Protocol {
+	case protocolWSL:
+		if host.Address == "" {
+			return "WSL"
+		}
+		return host.Address
 	case protocolVNC:
 		target := "vnc://" + host.Address
 		if host.ViaSSH {
@@ -627,6 +709,12 @@ func hostTarget(host Host) string {
 // normalizeEndpoint gives a host the port its protocol defaults to when it has
 // none, and takes the account and port away from one that has no use for them.
 func (host *Host) normalizeEndpoint() {
+	if host.isWSL() {
+		host.Port, host.System = 0, wslHostSystem(host.Address)
+		host.Credential, host.Proxy, host.ProxyProfile, host.ProxyBypass = "", nil, "", ""
+		host.Encoding, host.IdleKeepAlive, host.IdleInput, host.IdleInputCustom = "", 0, idleInputProtocolDefault, ""
+		return
+	}
 	if host.Protocol == protocolSerial {
 		host.User, host.Port = "", 0
 		return

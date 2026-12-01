@@ -77,6 +77,10 @@ type desktopRequest struct {
 	// desktop.Options.VerifyCertificate.
 	Verify          func(address string, der []byte) error
 	VerifyServerKey func(address string, publicKeyDER []byte) error
+	// FilePromises lets an RDP session leave the remote clipboard's files on
+	// the server until this computer pastes the promise; see
+	// desktop.Options.DeferClipboardFiles.
+	FilePromises bool
 }
 
 // openDesktopSession is the production opener.
@@ -108,11 +112,13 @@ func openDesktopSession(ctx context.Context, request desktopRequest) (desktop.Se
 	if host.Protocol == protocolRDP {
 		options.Username, options.Domain = rdpAccount(host.User)
 		options.Audio = !host.NoAudio // silent only when the host asked for it
+		options.Microphone = host.Microphone
 		options.Console = host.Console
 		options.StandardSecurity = host.StandardSecurity
 		options.LegacyTLS = host.LegacyTLS
 		effects := host.desktopEffects()
 		options.Effects = &effects
+		options.DeferClipboardFiles = request.FilePromises
 		options.Width, options.Height, options.Scale = request.Width, request.Height, request.Scale
 		if request.Verify != nil {
 			typedAddress := net.JoinHostPort(host.Address, strconv.Itoa(int(host.Port)))
@@ -685,6 +691,7 @@ func (state *State) newDesktopConn(session *Session, host Host) *desktopConn {
 		certs = pins.New(filepath.Join(filepath.Dir(state.options.KnownHostsPath), rdpCertificatesFile))
 	}
 	conn := newDesktopConn(host, notify, open, state.connectionTimeout, state.proxyForHost(host), certs)
+	conn.request.FilePromises = state.clipboardFilePromises()
 	if state.options.KnownHostsPath != "" {
 		conn.identityFile = filepath.Join(filepath.Dir(state.options.KnownHostsPath), rdpCertificatesFile)
 	}
@@ -717,6 +724,11 @@ func (state *State) newDesktopConn(session *Session, host Host) *desktopConn {
 		}
 	}
 	target := state.desktopTargetFor(session)
+	if size, fixed := host.fixedDesktopSize(); fixed {
+		// The server's own interface scale stays 100%: the fixed size is a
+		// resolution, and the picture is scaled to the pane on this side.
+		target = desktopTarget{width: size.width, height: size.height, scale: 1}
+	}
 	conn.request.Width, conn.request.Height, conn.request.Scale = target.width, target.height, target.scale
 	var config sshconn.Config
 	tunneled := false

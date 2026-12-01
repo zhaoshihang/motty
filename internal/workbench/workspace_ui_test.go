@@ -65,7 +65,8 @@ func TestClosingSplitRestoresPopulatedTerminal(t *testing.T) {
 			var canvas gfx.Canvas
 			state.Paint(&canvas, size)
 			hit, ok := hitByID(&canvas, terminalTestHitByID(state, originalID))
-			if !ok || hit.Bounds.Width != 1200-terminalToolRailExtent {
+			rails := state.toolbarDockSideReserveFor(true, true) + state.toolbarDockSideReserveFor(false, true)
+			if !ok || hit.Bounds.Width != 1200-rails {
 				t.Fatalf("restored terminal hit = %+v", hit)
 			}
 		})
@@ -91,11 +92,17 @@ func TestManagementUsesSidebarAndTerminalUsesFullWorkspace(t *testing.T) {
 			t.Fatalf("terminal painted management navigation %d: %+v", id, hit)
 		}
 	}
-	if bounds := state.workspacePixelBounds(size); bounds.X != 0 || bounds.Width != size.Width-terminalToolRailExtent {
-		t.Fatalf("terminal workspace = %+v, want room for the shared right rail", bounds)
+	// The terminal takes the whole width the two tool rails leave: the session's
+	// at the right and the files tools' at the left.
+	left, right := state.toolbarDockSideReserveFor(true, true), state.toolbarDockSideReserveFor(false, true)
+	if right != terminalToolRailExtent {
+		t.Fatalf("right rail = %v, want %v", right, terminalToolRailExtent)
+	}
+	if bounds := state.workspacePixelBounds(size); bounds.X != left || bounds.Width != size.Width-left-right {
+		t.Fatalf("terminal workspace = %+v, want the room between the rails", bounds)
 	}
 	terminalHit, ok := hitByID(&terminal, terminalTestHit(state, &state.sessions[0]))
-	if !ok || terminalHit.Bounds.X != 0 || terminalHit.Bounds.Width != size.Width-terminalToolRailExtent {
+	if !ok || terminalHit.Bounds.X != left || terminalHit.Bounds.Width != size.Width-left-right {
 		t.Fatalf("single terminal does not use full workspace: %+v", terminalHit)
 	}
 }
@@ -517,10 +524,11 @@ func TestContextDividerPersistsWidthAndRestoresTerminalFocus(t *testing.T) {
 	if divider.Cursor != gfx.PointerCursorResizeHorizontal {
 		t.Fatalf("context divider cursor = %v", divider.Cursor)
 	}
-	base := state.baseWorkspacePixelBounds(size)
-	dragX := base.X + 400 + 0.5
+	pressX := divider.Bounds.X + divider.Bounds.Width/2
+	// The divider follows the pointer from where it was pressed.
+	dragX := pressX + 400 - state.panelExtent(sidePanelFiles, size)
 	y := divider.Bounds.Y + divider.Bounds.Height/2
-	state.Pointer(gfx.PointerEvent{Kind: gfx.PointerDown, Button: gfx.PointerButtonPrimary, Target: hitContextDivider, X: divider.Bounds.X, Y: y, Viewport: size})
+	state.Pointer(gfx.PointerEvent{Kind: gfx.PointerDown, Button: gfx.PointerButtonPrimary, Target: hitContextDivider, X: pressX, Y: y, Viewport: size})
 	move := state.Pointer(gfx.PointerEvent{Kind: gfx.PointerMove, Button: gfx.PointerButtonPrimary, Target: hitContextDivider, Captured: true, X: dragX, Y: y, Viewport: size})
 	release := state.Pointer(gfx.PointerEvent{Kind: gfx.PointerUp, Button: gfx.PointerButtonPrimary, Target: hitContextDivider, Captured: true, X: dragX, Y: y, Viewport: size})
 	context, _ := state.deck.Context(state.deck.ActiveWorkspace())
@@ -1115,5 +1123,34 @@ func TestTabbedWorkspacePaneTabsKeepOneWidth(t *testing.T) {
 	}
 	if widths[0] < 120 || widths[0] > 160 {
 		t.Fatalf("pane tab width %v, want one 160px page share", widths[0])
+	}
+}
+
+func TestContextPanelMaxWidthMatchesMonitor(t *testing.T) {
+	if layoutcore.MaxContextWidth != layoutcore.MaxMonitorWidth {
+		t.Fatalf("MaxContextWidth = %v, want %v (MaxMonitorWidth)", layoutcore.MaxContextWidth, layoutcore.MaxMonitorWidth)
+	}
+	state := threeVisiblePaneState(t)
+	workspaceID := state.deck.ActiveWorkspace()
+	if err := state.deck.SetContext(workspaceID, layoutcore.ContextState{
+		Kind:  layoutcore.ContextSFTP,
+		Open:  true,
+		Width: layoutcore.DefaultContextWidth,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	size := gfx.Size{Width: 1800, Height: 900}
+	state.Resize(size)
+	var canvas gfx.Canvas
+	state.Paint(&canvas, size)
+
+	base := state.baseWorkspacePixelBounds(size)
+	state.dragContextDivider(gfx.PointerEvent{Viewport: size, X: base.X + 900})
+	context, ok := state.deck.Context(workspaceID)
+	if !ok {
+		t.Fatal("missing workspace context")
+	}
+	if context.Width != layoutcore.MaxMonitorWidth {
+		t.Fatalf("dragged file sidebar width = %v, want %v", context.Width, layoutcore.MaxMonitorWidth)
 	}
 }

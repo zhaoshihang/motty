@@ -56,6 +56,10 @@ type Config struct {
 	// Args starts a specific local executable without interpreting a shell
 	// command. Nil preserves the platform's normal interactive shell behavior.
 	Args []string
+	// UserArgs are arguments the user chose for this program. They follow the
+	// program's own startup arguments (Args, or a login shell's -l on Unix); a
+	// PowerShell that stays interactive keeps Motty's directory reports.
+	UserArgs []string
 	// Dir is the working directory. Empty means the user's home directory.
 	Dir string
 	// DirectoryToken enables prompt directory reports for supported local shells.
@@ -65,6 +69,9 @@ type Config struct {
 	// login shell with directory reports (Shell "wsl:<distribution>"). Empty
 	// starts the distribution's own login shell untouched.
 	WSLScript string
+	// WSLUser and WSLDirectory override the distribution's default user and
+	// starting folder. WSLDirectory is a Linux path; Dir is a Windows path.
+	WSLUser, WSLDirectory string
 	// Env is added to the environment the shell inherits.
 	Env []string
 	// Notify is called after output arrives and when the shell ends, from any

@@ -35,8 +35,9 @@ type secretsUI struct {
 	// worked out when it opened, and save whether the box is ticked.
 	canSave, save bool
 
-	unlock      text.Editor
-	dialogError string
+	unlock       text.Editor
+	dialogError  string
+	forgetReturn modalKind
 	// after is what to do once the vault is unlocked from Settings.
 	after func()
 	// actions is where Settings lays out its buttons, so painting them keeps no
@@ -73,6 +74,8 @@ const (
 const (
 	hostPasswordPart = "password"
 	hostOTPPart      = "otp"
+	// hostLoginPasswordPart answers the password prompt of a login command.
+	hostLoginPasswordPart = "login-password"
 )
 
 func hostSecretName(catalogID, part string) string { return "host:" + catalogID + ":" + part }
@@ -101,6 +104,11 @@ func (state *State) otpSecretName(session *Session) string {
 // aiKeySecretName is where the API key of an AI provider is kept. The provider
 // ID is random, so the name is the same on every computer the vault syncs to.
 func aiKeySecretName(providerID string) string { return "aikey:" + providerID }
+
+// aiProxyPasswordSecretName is where a provider's proxy password is kept. It
+// shares the aikey: prefix so the sync engine treats it as AI configuration and
+// reloads the providers when it changes.
+func aiProxyPasswordSecretName(providerID string) string { return "aikey:" + providerID + ":proxy" }
 
 func passphraseSecretName(identity string) string { return "passphrase:" + identity }
 
@@ -288,10 +296,12 @@ func (state *State) rememberSecret(session *Session) {
 		return
 	}
 	if err := state.secrets.vault.Set(name, value); err != nil {
-		state.status = fmt.Sprintf(state.messages.VaultSaveFailedFmt, state.vaultErrorText(err))
+		// The main window does not paint state.status; a save the user asked
+		// for must be answered where they can see it.
+		state.showActionFailure(state.messages.PasswordSave, err, fmt.Sprintf(state.messages.VaultSaveFailedFmt, state.vaultErrorText(err)))
 		return
 	}
-	state.status = fmt.Sprintf(state.messages.VaultSavedFmt, session.endpoint.User+"@"+session.endpoint.Host)
+	state.showActionInfo(state.messages.PasswordSave, fmt.Sprintf(state.messages.VaultSavedFmt, session.endpoint.User+"@"+session.endpoint.Host))
 }
 
 // vaultErrorText says why the vault refused, in the current language.
@@ -396,7 +406,7 @@ func (state *State) declareVaultUnlockBody(c ui.C) {
 	secrets.unlockText.Invalid = secrets.dialogError != ""
 	ui.Column(c).Fill().PadSides(2, 4, 0, 4).Gap(12).Children(func() {
 		ui.FormField(c, &secrets.unlockForm, m.VaultUnlockLabel).FillWidth().Height(dialogRowHeight(c.Theme())).Children(func() {
-			box := ui.TextFieldID(c, hitVaultUnlockField, &secrets.unlockText, m.VaultUnlockLabel, "")
+			box := ui.TextField(c, &secrets.unlockText, m.VaultUnlockLabel, "", ui.WithID(hitVaultUnlockField))
 			icon, label := lucideIcons[iconEye], m.ShowSecret
 			if secrets.unlockShown {
 				icon, label = lucideIcons[iconEyeOff], m.HideSecret
@@ -410,25 +420,52 @@ func (state *State) declareVaultUnlockBody(c ui.C) {
 	})
 }
 
+func (state *State) openVaultForgetFromHostDialog() {
+	state.secrets.forgetReturn = state.modal
+	state.openVaultForget()
+}
+
 func (state *State) openVaultForget() {
 	state.modal = modalVaultForget
 	state.secrets.dialogError = ""
 }
 
 func (state *State) clickVaultForget(id gfx.ID) {
+	returningHost := state.secrets.forgetReturn == modalNewHost
+	state.secrets.forgetReturn = modalNone
 	switch id {
 	case hitVaultForgetConfirm:
 		if state.secrets.vault != nil {
 			if err := state.secrets.vault.Clear(); err != nil {
 				state.status = fmt.Sprintf(state.messages.VaultSaveFailedFmt, state.vaultErrorText(err))
-			} else {
-				state.status = state.messages.VaultCleared
+				if returningHost {
+					// The form is still the user's work: say why on it, not behind it.
+					state.modal = modalNewHost
+					state.dialogError = state.status
+					state.editor.keyLostError = ""
+					return
+				}
+				state.closeModal()
+				state.showNextPrompt()
+				return
 			}
+			state.status = state.messages.VaultCleared
 			state.reloadStoredIdentities()
+		}
+		if returningHost {
+			state.modal = modalNewHost
+			state.dialogError = ""
+			state.editor.keyLostError = ""
+			state.submitHostDialog()
+			return
 		}
 		state.closeModal()
 		state.showNextPrompt()
 	case hitVaultForgetCancel, hitVaultForgetClose, hitVaultForgetDismiss:
+		if returningHost {
+			state.modal = modalNewHost
+			return
+		}
 		state.closeModal()
 		state.showNextPrompt()
 	}
@@ -496,7 +533,7 @@ func (state *State) clickVaultSettings(id gfx.ID) bool {
 func (state *State) paintSecuritySettings(page *settingsPage) {
 	m := state.messages
 	page.groups(func() {
-		state.paintCredentialSettings(page)
+		state.paintAppLockSettings(page)
 		state.paintSessionLogSettingsGroup(page)
 		vaultFile := state.secrets.vault
 		if vaultFile == nil {

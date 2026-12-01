@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -43,6 +44,7 @@ var (
 	hitDocumentConfirmUpload = tree.ID(documentHits, "confirm-upload")
 	hitDocumentUploadConfirm = tree.ID(documentHits, "upload-confirm")
 	hitDocumentLocation      = tree.ID(documentHits, "location")
+	hitDocumentPath          = tree.ID(documentHits, "path")
 	hitDocumentStatus        = tree.ID(documentHits, "status")
 	hitDocumentDiffScroll    = tree.ID(documentHits, "diff-scroll-v")
 	hitDocumentDiffScrollX   = tree.ID(documentHits, "diff-scroll-h")
@@ -120,7 +122,7 @@ func (d *fileDocument) paint(canvas *gfx.Canvas, size gfx.Size) {
 		d.ui.editorBounds = d.ui.contentBox.Rect()
 		d.paintCodeEditor(canvas, theme, d.ui.contentBox.Rect())
 	}
-	d.notices.paint(canvas, theme, gfx.Rect{Width: size.Width, Height: size.Height})
+	d.notices.paintAt(canvas, theme, gfx.Rect{Width: size.Width, Height: size.Height}, d.owner.toastPlacement.position())
 	d.ui.tooltip.Paint(canvas, theme, gfx.Rect{Width: size.Width, Height: size.Height}, components.TooltipOptions{Layer: tooltipLayer, SideOffset: tooltipGap}, components.HoverTooltipDelay)
 }
 
@@ -128,7 +130,7 @@ func (d *fileDocument) paint(canvas *gfx.Canvas, size gfx.Size) {
 // one page while the manager paints, else the document's own.
 func (d *fileDocument) windowPage() *ui.Page {
 	if d.owner.fileWindows.painting {
-		return d.owner.fileWindows.editPage(&d.owner.theme)
+		return d.owner.fileWindows.editPage(&d.owner.theme, &d.owner.editMenu)
 	}
 	return d.documentPage()
 }
@@ -149,6 +151,7 @@ func (d *fileDocument) declareEditWindow(c ui.C) {
 				d.owner.fileWindows.declareTabsSection(c, bounds.Width)
 				ui.Divider(c).Background(theme.Border)
 			}
+			d.declareLocationRow(c)
 			if d.problem != "" {
 				ui.Paragraph(c, d.problem, 4).FontSize(theme.Metrics.FontSizeS).Color(theme.Danger).LineHeight(18)
 			}
@@ -172,6 +175,9 @@ func (d *fileDocument) declareEditWindow(c ui.C) {
 					d.pageButton(c, "zoom-in", hitDocumentZoomIn, "+").Small().Outline()
 				}
 				if d.image == nil && d.ready {
+					if d.canFormatConfig() {
+						d.pageButton(c, "format", hitDocumentFormat, d.owner.messages.CodeEditor.Format).Small().Outline().Disabled(!d.canEditCode())
+					}
 					wrap := d.owner.messages.CodeEditor.WrapOn
 					if d.edit.noWrap {
 						wrap = d.owner.messages.CodeEditor.WrapOff
@@ -201,6 +207,35 @@ func (d *fileDocument) declareEditWindow(c ui.C) {
 	// A note that could not be saved asks in this window too, not only in the
 	// workbench window behind it.
 	d.owner.declareNoteExit(c)
+}
+
+// locationFolder is the folder the document is in, which is what the location
+// row shows: the file's own name is the window title, so cutting a long folder
+// at its end never hides the name. The whole path stays in the row's hint.
+func (d *fileDocument) locationFolder() string {
+	dir := path.Dir(filepath.ToSlash(d.location))
+	if d.local {
+		dir = filepath.Dir(d.location)
+	}
+	if dir == "." || dir == "" {
+		return d.location
+	}
+	return dir
+}
+
+// declareLocationRow declares a single-line row with the folder of the active
+// document above the editor, so the path reads without hovering.
+func (d *fileDocument) declareLocationRow(c ui.C) {
+	if d.location == "" {
+		return
+	}
+	theme := d.owner.Theme()
+	folder := d.locationFolder()
+	ui.Row(c).FillWidth().Height(20).Shrink(0).Items(ui.Center).Children(func() {
+		ui.Text(c, folder).FontSize(theme.Metrics.FontSizeS).Color(theme.MutedForeground).
+			Ellipsis().LineHeight(20).Grow(1).
+			HitWith(hitDocumentPath, folder, gfx.HitOptions{Role: gfx.RoleGroup, SkipFocus: true, Hint: d.location})
+	})
 }
 
 // declareEncoding declares the footer's encoding select: a label and the page's
@@ -369,7 +404,7 @@ func (d *fileDocument) comparisonPage() *ui.Page {
 	if uiState.page == nil {
 		uiState.compareView = d.declareComparisonWindow
 		uiState.page = ui.NewPage(ui.PageConfig{
-			Tree: &tree, Root: fmt.Sprintf("file-comparison-%d", fileWindowPageSeq.Add(1)), Theme: &d.owner.theme, View: uiState.compareView,
+			Tree: &tree, Root: fmt.Sprintf("file-comparison-%d", fileWindowPageSeq.Add(1)), Theme: &d.owner.theme, EditMenu: &d.owner.editMenu, View: uiState.compareView,
 		})
 	}
 	return uiState.page
@@ -948,8 +983,12 @@ func (d *fileDocument) scroll(event gfx.ScrollEvent) gfx.EventResult {
 		if event.Modifiers&(gfx.ModifierControl|gfx.ModifierMeta) != 0 {
 			d.zoom(float32(math.Pow(1.0015, float64(-event.DeltaY))))
 		} else {
-			d.ui.pan.X -= event.DeltaX
-			d.ui.pan.Y -= event.DeltaY
+			dx, dy := event.DeltaX, event.DeltaY
+			if event.Pages != 0 {
+				dx, dy = event.StepXIn(1, d.ui.imageBounds.Width), event.StepYIn(1, d.ui.imageBounds.Height)
+			}
+			d.ui.pan.X -= dx
+			d.ui.pan.Y -= dy
 			width := float32(d.image.Width) * d.ui.imageGeometry.Scale
 			height := float32(d.image.Height) * d.ui.imageGeometry.Scale
 			x, y := max((width-d.ui.imageBounds.Width)/2, 0), max((height-d.ui.imageBounds.Height)/2, 0)

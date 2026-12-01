@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/headless"
 	"github.com/vivaui/viva/keymap"
@@ -17,7 +19,11 @@ import (
 	layoutcore "motty/internal/workspace"
 )
 
-type remoteWindowHost struct{ windows []*remoteNativeWindow }
+type remoteWindowHost struct {
+	windows []*remoteNativeWindow
+	mu      sync.Mutex
+	posted  []func()
+}
 type remoteNativeWindow struct {
 	config app.Config
 	closed func()
@@ -59,6 +65,7 @@ func (h *remoteWindowHost) until(t *testing.T, done func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
+		h.drain()
 		for _, w := range h.windows {
 			if !w.done && w.config.OnWake != nil {
 				w.config.OnWake()
@@ -151,6 +158,7 @@ func TestRemoteNativeWindowDoesNotBlockTheWorkbenchAndKeepsItsServer(t *testing.
 		fake.mu.Unlock()
 		state.options.OpenContentWindow = application.OpenContentWindow
 		source := state.activeSessionID
+		state.remote.tab = remoteProcesses
 		state.Click(hitRemoteToolsOpen)
 		if state.modal != modalNone || len(state.remoteWindows) != 1 || len(host.windows) != 1 {
 			t.Fatal("opening native tools blocked the workbench or failed to create a window")
@@ -208,7 +216,8 @@ func TestRemoteNativeWindowDoesNotBlockTheWorkbenchAndKeepsItsServer(t *testing.
 		w.act(hitFormSubmit)
 		host.until(t, func() bool { return !w.ui.remote.loading })
 		if server.ran("kill -KILL 2211") != 1 || otherServer.ran("kill") != 0 {
-			t.Fatal("confirmation operated on the selected main tab instead of the captured server")
+			t.Fatalf("confirmation operated on the selected main tab instead of the captured server: captured=%d other=%d",
+				server.ran("kill"), otherServer.ran("kill"))
 		}
 		clickRemoteTabChoice(t, w, w.owner.messages.Tools.RemoteTabImages)
 		host.until(t, func() bool { return !w.ui.remote.loading })
@@ -222,6 +231,12 @@ func TestRemoteNativeWindowDoesNotBlockTheWorkbenchAndKeepsItsServer(t *testing.
 		formSize := gfx.Size{Width: 1100, Height: 780}
 		w.paint(&formCanvas, formSize)
 		clickPageControl(t, w, &formCanvas, w.owner.messages.Tools.RemotePull, gfx.RoleButton, formSize)
+		// The command is built for the server's engine off the window thread.
+		host.until(t, func() bool {
+			shell.mu.Lock()
+			defer shell.mu.Unlock()
+			return strings.Contains(string(shell.input), "docker pull alpine:latest\r")
+		})
 		shell.mu.Lock()
 		actual := string(shell.input)
 		shell.mu.Unlock()
@@ -243,6 +258,7 @@ func TestRemoteNativeWindowDoesNotBlockTheWorkbenchAndKeepsItsServer(t *testing.
 		w.ui.remote.auto.enabled = true
 		w.ui.remote.auto.restart()
 		w.act(hitRemoteLogs)
+		host.until(t, func() bool { return strings.Contains(shell.typed(), "docker logs") })
 		if !strings.Contains(shell.typed(), "docker logs") || strings.Contains(peerShell.typed(), "docker logs") ||
 			!w.ui.remote.auto.enabled || w.ui.modal != modalRemoteTools {
 			t.Fatal("tool command was broadcast into another pane or disabled the tool surface")
@@ -391,7 +407,7 @@ func TestRemoteNativeWindowCloseCancelsWorkAndRejectsLateResults(t *testing.T) {
 	})
 }
 
-func TestRemoteProcessButtonOpensProcessTabAndReusesToolsWindow(t *testing.T) {
+func TestRemoteProcessButtonOpensTheContainersTabAndReusesItsWindow(t *testing.T) {
 	withRemoteWindowApplication(t, func(application *app.Application, host *remoteWindowHost) {
 		state, _, fake, _ := liveSession(t)
 		server := &remoteServer{}
@@ -407,16 +423,16 @@ func TestRemoteProcessButtonOpensProcessTabAndReusesToolsWindow(t *testing.T) {
 		}
 		w := state.remoteWindows[0]
 		host.until(t, func() bool { return !w.ui.remote.loading })
-		if w.ui.remote.tab != remoteProcesses || state.modal != modalNone {
-			t.Fatalf("process button opened tab %v with owner modal %v", w.ui.remote.tab, state.modal)
+		if w.ui.remote.tab != remoteContainers || state.modal != modalNone {
+			t.Fatalf("the tools button opened tab %v with owner modal %v", w.ui.remote.tab, state.modal)
 		}
 
-		clickRemoteTabChoice(t, w, w.owner.messages.Tools.RemoteTabContainers)
-		host.until(t, func() bool { return !w.ui.remote.loading && w.ui.remote.tab == remoteContainers })
-		state.Click(hitProcessToolsOpen)
+		clickRemoteTabChoice(t, w, w.owner.messages.Tools.RemoteTabProcesses)
 		host.until(t, func() bool { return !w.ui.remote.loading && w.ui.remote.tab == remoteProcesses })
-		if len(host.windows) != 1 || host.windows[0].shows != 1 || w.ui.remote.tab != remoteProcesses {
-			t.Fatal("process button duplicated the window or failed to return to its tab")
+		state.Click(hitProcessToolsOpen)
+		host.until(t, func() bool { return !w.ui.remote.loading && w.ui.remote.tab == remoteContainers })
+		if len(host.windows) != 1 || host.windows[0].shows != 1 || w.ui.remote.tab != remoteContainers {
+			t.Fatal("the tools button duplicated the window or failed to return to its first tab")
 		}
 	})
 }
@@ -468,6 +484,7 @@ func TestRemoteNativeWindowFollowsItsSessionBetweenWorkbenchWindows(t *testing.T
 		fake.mu.Unlock()
 		pair.first.options.OpenContentWindow = application.OpenContentWindow
 		pair.second.options.OpenContentWindow = application.OpenContentWindow
+		pair.first.remote.tab = remoteProcesses
 		pair.first.Click(hitRemoteToolsOpen)
 		w := pair.first.remoteWindows[0]
 		host.until(t, func() bool { return !w.ui.remote.loading })
@@ -535,6 +552,7 @@ func TestRemoteNativeWindowResizesWithReachableActionsAndVirtualScroll(t *testin
 		fake.runCommand = (&remoteServer{}).run
 		fake.mu.Unlock()
 		state.options.OpenContentWindow = application.OpenContentWindow
+		state.remote.tab = remoteProcesses
 		state.Click(hitRemoteToolsOpen)
 		w := state.remoteWindows[0]
 		host.until(t, func() bool { return !w.ui.remote.loading })
@@ -661,6 +679,7 @@ func TestRemoteNativeWindowWheelEndsOutsideTheTable(t *testing.T) {
 		fake.runCommand = (&remoteServer{}).run
 		fake.mu.Unlock()
 		state.options.OpenContentWindow = application.OpenContentWindow
+		state.remote.tab = remoteProcesses
 		state.Click(hitRemoteToolsOpen)
 		w := state.remoteWindows[0]
 		host.until(t, func() bool { return !w.ui.remote.loading })
@@ -1074,6 +1093,7 @@ func TestRemoteNativeWindowProcessDetailsTakesPointerAndKeys(t *testing.T) {
 		fake.runCommand = (&remoteServer{}).run
 		fake.mu.Unlock()
 		state.options.OpenContentWindow = application.OpenContentWindow
+		state.remote.tab = remoteProcesses
 		state.Click(hitRemoteToolsOpen)
 		w := state.remoteWindows[0]
 		host.until(t, func() bool { return !w.ui.remote.loading })
@@ -1149,6 +1169,39 @@ func TestRemoteNativeWindowProcessDetailsTakesPointerAndKeys(t *testing.T) {
 	})
 }
 
+// TestRemoteToolbarRefreshPressDoesNotShowTheKeyboardRing: a press on the toolbar's
+// refresh button moves pointer focus onto it, which is not a keyboard focus. The
+// halo belongs to the keyboard, so the press must leave the button quiet.
+func TestRemoteToolbarRefreshPressDoesNotShowTheKeyboardRing(t *testing.T) {
+	withRemoteWindowApplication(t, func(application *app.Application, host *remoteWindowHost) {
+		state, _, fake, _ := liveSession(t)
+		fake.mu.Lock()
+		fake.runCommand = (&remoteServer{}).run
+		fake.mu.Unlock()
+		state.options.OpenContentWindow = application.OpenContentWindow
+		state.Click(hitRemoteToolsOpen)
+		w := state.remoteWindows[0]
+		host.until(t, func() bool { return !w.ui.remote.loading })
+		driver := nativeWindowDriver(t, host.windows[0].config)
+		refresh := driverHit(t, driver, w.ui.messages.Tools.RemoteRefresh, gfx.RoleButton)
+		driverClick(t, driver, refresh)
+		host.until(t, func() bool { return !w.ui.remote.loading })
+		if err := driver.Paint(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := driver.Snapshot()
+		if snapshot.Focused != refresh.ID {
+			t.Fatalf("a press on the refresh button focused %v, want %v", snapshot.Focused, refresh.ID)
+		}
+		halo := components.ButtonRecipe(w.ui.Theme(), components.ButtonGhost, gfx.State{FocusVisible: true}).Ring
+		for _, primitive := range snapshot.Primitives {
+			if primitive.Color == halo {
+				t.Fatalf("the pressed refresh button paints the keyboard's focus ring: %+v", primitive)
+			}
+		}
+	})
+}
+
 // TestRemoteNativeWindowMenusAndFormsTakePointer holds the window's other
 // overlays live through the real input path: an interval menu opened from its
 // control, and the confirmation a footer action opens.
@@ -1159,6 +1212,7 @@ func TestRemoteNativeWindowMenusAndFormsTakePointer(t *testing.T) {
 		fake.runCommand = (&remoteServer{}).run
 		fake.mu.Unlock()
 		state.options.OpenContentWindow = application.OpenContentWindow
+		state.remote.tab = remoteProcesses
 		state.Click(hitRemoteToolsOpen)
 		w := state.remoteWindows[0]
 		host.until(t, func() bool { return !w.ui.remote.loading })
@@ -1195,6 +1249,7 @@ func TestRemoteNativeWindowDialogsArePageControls(t *testing.T) {
 		session, _ := state.sessionByIDPointer(state.activeSessionID)
 		session.conn = &sudoRunnerTestConn{fakeConn: fake, run: server.run}
 		state.options.OpenContentWindow = application.OpenContentWindow
+		state.remote.tab = remoteProcesses
 		state.Click(hitRemoteToolsOpen)
 		w := state.remoteWindows[0]
 		host.until(t, func() bool { return !w.ui.remote.loading })
@@ -1268,8 +1323,27 @@ func TestRemoteNativeWindowDialogsArePageControls(t *testing.T) {
 	})
 }
 
+// Post queues the work for the test's goroutine, as the application runs it on
+// the loop after the handler that asked for it: work run at once, from the
+// goroutine that built it, can land before that handler has returned.
 func (h *remoteWindowHost) Post(fn func()) {
 	if fn != nil {
+		h.mu.Lock()
+		h.posted = append(h.posted, fn)
+		h.mu.Unlock()
+	}
+}
+
+func (h *remoteWindowHost) drain() {
+	for {
+		h.mu.Lock()
+		if len(h.posted) == 0 {
+			h.mu.Unlock()
+			return
+		}
+		fn := h.posted[0]
+		h.posted = h.posted[1:]
+		h.mu.Unlock()
 		fn()
 	}
 }

@@ -89,9 +89,12 @@ import (
 // writers would drop the new toolbar key and silently move it back.
 // Version 28 preserves the device-local interface text size as a pixel number:
 // an older full save would drop the field and reset the size.
+// Version 29 lists the shipped highlight rules with the user's and gives every
+// highlight a name, an off switch and a place in the list: highlights are array
+// records, so an older writer would drop those fields and reorder the list.
 // Toolbar preferences use optional setting records. Older clients preserve
 // unknown setting IDs, so promoting them from local state needs no new epoch.
-const configFormat = 28
+const configFormat = 29
 
 const (
 	kindSetting             = "setting"
@@ -206,7 +209,11 @@ var entityFields = []entityField{
 	}},
 	{field: "proxies", kind: "proxy", key: proxyRecordKey},
 	{field: "snippets", kind: "snippet", key: func(fields map[string]json.RawMessage) string { return fieldText(fields, "name") }},
+	{field: "snippet_groups", kind: "snippet-group", key: func(fields map[string]json.RawMessage) string { return fieldText(fields, "name") }},
 	{field: "highlights", kind: "highlight", key: func(fields map[string]json.RawMessage) string {
+		if preset := fieldText(fields, "preset"); preset != "" {
+			return joinKey("preset", preset)
+		}
 		return joinKey(fieldText(fields, "pattern"), fieldText(fields, "regex"), fieldText(fields, "case_sensitive"))
 	}},
 	{field: "autofill_rules", kind: "autofill", key: func(fields map[string]json.RawMessage) string { return fieldText(fields, "id") }},
@@ -244,6 +251,7 @@ var syncedSettings = map[string]bool{
 	"host_order":                   true,
 	"hidden_host_tags":             true,
 	"highlight_builtin":            true,
+	"highlight_off":                true,
 	"terminalOption":               true,
 	"terminal_scrollback":          true,
 	"connection_timeout_seconds":   true,
@@ -260,16 +268,19 @@ var syncedSettings = map[string]bool{
 	"tab_title_mode":               true,
 	"terminal_show_latency":        true,
 	"toolbars":                     true,
+	"toast_position":               true,
 	"terminal_bell_off":            true,
 	"terminal_link_plain_click":    true,
 	"terminal_input_click_off":     true,
 	"terminal_scheme":              true,
 	"terminal_scheme_dark":         true,
 	"terminal_scheme_light":        true,
+	"appearance_follow_terminal":   true,
 	"terminal_padding":             true,
 	"terminal_gutter":              true,
 	"terminal_intense":             true,
 	"terminal_line_height":         true,
+	"terminal_scrollbar_size":      true,
 	"terminal_notifications":       true,
 	"terminal_paste_image":         true,
 	"terminal_password_hint":       true,
@@ -282,7 +293,15 @@ var syncedSettings = map[string]bool{
 	"sftp_terminal_follow":         true,
 	"sftp_path_input":              true,
 	"sftp_panel_auto_open":         true,
+	"sftp_clear_uploads":           true,
+	"sftp_transfer_auto_open_off":  true,
 	"sftp_panel_side":              true,
+	"sftp_window_order":            true,
+	"sftp_open_mode":               true,
+	"sftp_directory_tree":          true,
+	"sftp_hidden_off":              true,
+	"sftp_local_show_hidden":       true,
+	"sftp_columns":                 true,
 	"command_history":              true,
 	"command_completion_mode":      true,
 	"command_suggest_off":          true,

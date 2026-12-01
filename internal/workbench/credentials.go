@@ -7,11 +7,12 @@ import (
 	"slices"
 	"strings"
 
+	"motty/internal/sshconn"
+
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/ui"
-	"motty/internal/sshconn"
 )
 
 // Identities. One login name and password kept once and used by several hosts: a
@@ -148,18 +149,12 @@ func (state *State) restoreCredentials(saved savedState) {
 var credentialHits = tree.Feature("credentials")
 
 var (
-	hitSettingsCredentialAdd = tree.ID(credentialHits, "settings-credential-add")
-	hitCredentialName        = tree.ID(credentialHits, "credential-name")
-	hitCredentialUser        = tree.ID(credentialHits, "credential-user")
-	hitCredentialPassword    = tree.ID(credentialHits, "credential-password")
-	hitCredentialSubmit      = tree.ID(credentialHits, "credential-submit")
-	hitCredentialCancel      = tree.ID(credentialHits, "credential-cancel")
-	hitCredentialClose       = tree.ID(credentialHits, "credential-close")
-)
-
-var (
-	hitCredentialEditList   = tree.Sub(credentialHits, tree.Name("credential-edit"))   // + credential index
-	hitCredentialDeleteList = tree.Sub(credentialHits, tree.Name("credential-delete")) // + credential index
+	hitCredentialName     = tree.ID(credentialHits, "credential-name")
+	hitCredentialUser     = tree.ID(credentialHits, "credential-user")
+	hitCredentialPassword = tree.ID(credentialHits, "credential-password")
+	hitCredentialSubmit   = tree.ID(credentialHits, "credential-submit")
+	hitCredentialCancel   = tree.ID(credentialHits, "credential-cancel")
+	hitCredentialClose    = tree.ID(credentialHits, "credential-close")
 )
 
 // credentialUI is the dialog that adds or edits a shared password.
@@ -168,6 +163,7 @@ type credentialUI struct {
 	editing              string
 	name, user, password text.Editor
 	dialogError          string
+	dialogErrorSelection ui.TextSelectionState // what the user selected of dialogError, to copy it
 	// passwordShown swaps the password's bullets for its text, as the field's
 	// eye button does; closing the dialog forgets it.
 	passwordShown bool
@@ -333,8 +329,10 @@ func (state *State) declareCredentialDialog(c ui.C) {
 			}
 			state.credentialField(c, hitCredentialPassword, &form.passwordField, m.Password, placeholder, 62, true)
 			if form.dialogError != "" {
-				ui.Text(c, form.dialogError).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).
-					Color(state.pal.danger).LineHeight(18).MarginSides(15, 0, 0, 0)
+				ui.TextSelectionArea(c, &form.dialogErrorSelection).Children(func() {
+					ui.Text(c, form.dialogError).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).
+						Color(state.pal.danger).LineHeight(18).MarginSides(15, 0, 0, 0)
+				})
 			}
 		})
 	})
@@ -364,7 +362,7 @@ func (state *State) credentialField(c ui.C, id gfx.ID, field *ui.Field, title, p
 	field.Secure = secret && !form.passwordShown
 	ui.Column(c).Height(height).MarginSides(0, 0, 6, 0).Children(func() {
 		ui.Text(c, title).FontSize(m.FontSizeM).Weight(gfx.WeightMedium).Color(theme.Foreground).LineHeight(m.FontSizeM + 4).Ellipsis()
-		box := ui.TextFieldID(c, id, field, title, placeholder).Height(m.ControlHeight).MarginSides(gap, 0, 0, 0)
+		box := ui.TextField(c, field, title, placeholder, ui.WithID(id)).Height(m.ControlHeight).MarginSides(gap, 0, 0, 0)
 		if secret {
 			icon, label := lucideIcons[iconEye], state.messages.ShowSecret
 			if form.passwordShown {
@@ -379,43 +377,6 @@ func (state *State) credentialField(c ui.C, id gfx.ID, field *ui.Field, title, p
 			}
 		}
 	})
-}
-
-func (state *State) paintCredentialSettings(page *settingsPage) {
-	m := state.messages.Credentials
-	page.group(m.Group, func() {
-		for index, entry := range state.credentials {
-			uses := m.UsedByNone
-			if count := state.credentialUses(entry.ID); count > 0 {
-				uses = fmt.Sprintf(m.UsedByFmt, count)
-			}
-			if entry.User != "" {
-				uses = entry.User + " · " + uses
-			}
-			page.actionRow(entry.Name, uses, false,
-				components.ButtonAction{ID: hitCredentialEditList.At(index), Label: m.Edit, Variant: components.ButtonOutline},
-				components.ButtonAction{ID: hitCredentialDeleteList.At(index), Label: m.Delete, Variant: components.ButtonOutline})
-		}
-		page.actionRow(m.Row, m.RowDescription, len(state.credentials) >= maxCredentials,
-			components.ButtonAction{ID: hitSettingsCredentialAdd, Label: m.Add, Variant: components.ButtonOutline})
-	})
-}
-
-// clickCredentialSettings handles the Settings group's buttons.
-func (state *State) clickCredentialSettings(id gfx.ID) bool {
-	switch {
-	case id == hitSettingsCredentialAdd:
-		state.openCredentialDialog("")
-	case id.Scope() == hitCredentialEditList:
-		if index := item(id); index >= 0 && index < len(state.credentials) {
-			state.openCredentialDialog(state.credentials[index].ID)
-		}
-	case id.Scope() == hitCredentialDeleteList:
-		state.askDeleteCredential(item(id))
-	default:
-		return false
-	}
-	return true
 }
 
 // ---------------------------------------------------------------------------

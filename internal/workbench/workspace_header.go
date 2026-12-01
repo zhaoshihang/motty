@@ -85,10 +85,14 @@ func (state *State) planWorkspaceHeader(canvas *gfx.Canvas, size gfx.Size) (work
 	plan.light, plan.color = state.workspaceConnectionLight(plan.status)
 	plan.color = state.workspaceStatusInk(plan.color)
 	connectionWidth := canvas.TextWidthWeight(plan.connection, metrics.FontSizeS, gfx.WeightMedium) + 28
-	plan.broadcasting = state.broadcast == workspaceID
+	plan.broadcasting = state.broadcastAll || state.broadcast == workspaceID
 	plan.broadcastLabel = m.WorkspaceHeaderBroadcast
 	if plan.broadcasting {
-		plan.broadcastLabel = fmt.Sprintf(m.WorkspaceHeaderBroadcastingFmt, plan.status.Connected)
+		connected := plan.status.Connected
+		if state.broadcastAll {
+			connected, _ = state.broadcastAllStatus()
+		}
+		plan.broadcastLabel = fmt.Sprintf(m.WorkspaceHeaderBroadcastingFmt, connected)
 	}
 	plan.broadcastWidth = canvas.TextWidthWeight(plan.broadcastLabel, workspaceHeaderLabelSize, gfx.WeightMedium) + 36
 	plan.layoutLabel = m.WorkspaceHeaderLayout
@@ -208,7 +212,7 @@ func (state *State) paintWorkspaceBroadcast(canvas *gfx.Canvas, bounds gfx.Rect,
 	}
 	canvas.Rounded(bounds, radius.control, background)
 	if canvas.FocusVisible() == hitWorkspaceHeaderBroadcast {
-		canvas.RoundedBorder(bounds, radius.control, 1.5, pal.accent, background)
+		canvas.RoundedBorder(bounds, radius.control, 1.5, pal.focus, background)
 	}
 	canvas.DrawIcon(lucideIcons[iconRadio], gfx.Rect{X: bounds.X + 9, Y: bounds.Y + 7, Width: 16, Height: 16}, foreground)
 	canvas.Label(label, gfx.Rect{X: bounds.X + 30, Y: bounds.Y, Width: max(0, bounds.Width-36), Height: bounds.Height},
@@ -288,9 +292,9 @@ func (state *State) leaveWorkspaceForLibrary() {
 	state.clearBroadcast()
 	state.status = state.messages.Tools.StatusBroadcastOff
 	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok {
-		state.releaseIdleSFTP(session)
+		state.suspendIdleSFTP(session)
 	}
-	state.activeSection = sectionWorkspaces
+	state.setActiveSection(sectionWorkspaces)
 	state.workspaceHeaderMenu = workspaceHeaderMenuNone
 	state.save()
 }

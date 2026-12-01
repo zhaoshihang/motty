@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,6 +112,44 @@ func dualSFTPFixtureWith(t *testing.T, scale float64, referenceText bool) (*Stat
 	w.navigate(true, localDir)
 	dualWait(t, state, w, host.windows[0].view, func() bool { return !w.view.busy && len(w.view.rows) == 2 && w.view.lfolder.path == localDir })
 	return state, w, remote, host, localDir
+}
+
+// The transfer center lives in the main window even when the file window that
+// started an upload is detached. A transfer change must wake both windows, or
+// its row stays on "uploading" until the file window is closed.
+func TestDetachedWindowTransferWakesTheMainWindow(t *testing.T) {
+	state, source, _, _ := openTestSFTP(t)
+	host := &sftpNativeHost{scale: 1}
+	app.UseApplicationRunner(func(start func(app.Host) error) error { return start(host) })
+	t.Cleanup(func() { host.Quit(); app.UseApplicationRunner(nil) })
+
+	var mainWakes atomic.Int32
+	var w *sftpWindow
+	if err := app.RunApplication(func(application *app.Application) error {
+		state.options.OpenContentWindow = application.OpenContentWindow
+		state.options.Invalidate = func() { mainWakes.Add(1) }
+		state.openSFTPWindow(source)
+		w = state.sftpWindows[source.ID]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w == nil {
+		t.Fatal("no native transfer window")
+	}
+	dualWait(t, state, w, host.windows[0].view, func() bool { return !w.view.busy })
+
+	local := filepath.Join(t.TempDir(), "upload.txt")
+	if err := os.WriteFile(local, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := mainWakes.Load()
+	if _, queued := w.view.worker.QueueUpload(local, "/home/test/upload.txt", false, sftpclient.ExistingFail); !queued {
+		t.Fatal("upload was not queued")
+	}
+	if got := mainWakes.Load(); got <= before {
+		t.Fatalf("detached transfer did not wake the main window: wakes %d -> %d", before, got)
+	}
 }
 
 func dualWait(t *testing.T, state *State, w *sftpWindow, view *headless.Session, done func() bool) {
@@ -262,13 +301,17 @@ func TestSFTPWindowConflictNeedsConfirmation(t *testing.T) {
 	os.WriteFile(file, []byte("new content"), 0600)
 	w.queueEntries(true, []sftpclient.Entry{{Name: "notes.txt"}}, dir, w.view.path)
 	dualWait(t, state, w, view, func() bool {
-		return len(w.view.transfers) == 1 && w.view.transfers[0].State == sftpclient.TransferFailed
+		return len(w.view.transfers) == 1 && w.view.transfers[0].State == sftpclient.TransferFailed && len(w.view.conflictPrompt.targets) == 1
 	})
 	remote.mu.Lock()
 	before := string(remote.files["/home/test/notes.txt"])
 	remote.mu.Unlock()
 	if before != "hello world" {
 		t.Fatal("conflict overwrote without confirmation")
+	}
+	view.Keys("escape")
+	if len(w.view.conflictPrompt.targets) != 0 {
+		t.Fatal("Escape did not dismiss the quick conflict prompt")
 	}
 	index := state.transfers.byTask[transferKey{w.view, w.view.transfers[0].ID}]
 	dualClickID(t, view, tree.MountID(sftpWindowQueueActions, hitTransfersReplace.At(state.transfers.entries[index].id)))
@@ -586,6 +629,10 @@ func TestSFTPWindowLayoutAndEntryAtDisplayScales(t *testing.T) {
 					}
 				}
 			}
+			// The entry stands below the file control in a rail; the files tools
+			// start in the top bar, so put them in one.
+			state.placePanelTools(toolbarTerminal, []string{"files", "file-transfer"}, state.railToolbarDockZoneFor(toolbarTerminal, "files"))
+			state.toolbarDockChanged()
 			var canvas gfx.Canvas
 			state.Paint(&canvas, gfx.Size{Width: 1400, Height: 900})
 			var entry, files gfx.Rect
@@ -1049,4 +1096,35 @@ func canvasMenuHit(canvas *gfx.Canvas, label string) (gfx.Hit, bool) {
 		}
 	}
 	return gfx.Hit{}, false
+}
+
+// The press that follows an opening double click is a fresh click, not a third
+// opening: a triple click on a folder enters it and then selects what lies under
+// the pointer, as Finder and Explorer do.
+func TestSFTPWindowTripleClickEntersOneFolderAndSelectsTheNext(t *testing.T) {
+	state, w, _, host, localDir := dualSFTPFixture(t, 1)
+	view := host.windows[0].view
+	destination := filepath.Join(localDir, "destination")
+	if err := os.MkdirAll(filepath.Join(destination, "inner", "deeper"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	row := dualHit(t, view, dualRow(t, w, true, "destination"))
+	if err := view.Driver().ClickCount(row.X+30, row.Y+row.Height/2, 3); err != nil {
+		t.Fatal(err)
+	}
+	dualWait(t, state, w, view, func() bool { return w.pendingLocal == "" && w.view.lfolder.path != localDir })
+	// Let a second, unwanted navigation land before looking.
+	for range 50 {
+		state.Wake()
+		if err := view.Driver().Pump(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := w.view.lfolder.path; got != destination {
+		t.Fatalf("a triple click ended in %q, want it to stay in the first folder %q", got, destination)
+	}
+	if !w.view.lfolder.rows[0].selected {
+		t.Fatal("the press after the opening double click did not select the row under the pointer")
+	}
 }

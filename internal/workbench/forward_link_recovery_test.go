@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,55 +89,6 @@ func TestBackgroundForwardTunnelWaitingRetryRestartsOnNetworkRecovery(t *testing
 	state.Wake()
 	if forward.runner == nil || forward.pending {
 		t.Fatalf("forward after recovered dial = %+v", *forward)
-	}
-}
-
-func TestBackgroundForwardTunnelRevivesAfterRetriesExhaustedWhenNetworkRecovers(t *testing.T) {
-	state, world, watcher := linkTestState(t)
-	now := 10 * time.Second
-	state.options.Now = func() time.Duration { return now }
-	state.connectionReconnect = reconnectThree
-	forward := addResumingForward(t, state, "Database")
-
-	state.Click(hitForwardRowToggleList.At(int(forward.ID)))
-	world.conns[0].set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
-	state.Wake()
-
-	// Screen off / sleep: connection drops and all 3 retries fail while network is down.
-	world.conns[0].set(func(status *sshconn.Status) {
-		status.Phase = sshconn.PhaseClosed
-		status.Err = errors.Join(sshconn.ErrDisconnected, errors.New("network lost"))
-	})
-	state.Wake()
-	for _, delay := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
-		now += delay
-		state.Wake()
-		world.conns[len(world.conns)-1].set(func(status *sshconn.Status) {
-			status.Phase = sshconn.PhaseFailed
-			status.Err = errors.New("network unreachable")
-		})
-		state.Wake()
-	}
-
-	if forward.runner != nil || forward.pending || len(state.forwardTunnels) != 0 {
-		t.Fatalf("forward after exhausting retries = %+v tunnels=%d", *forward, len(state.forwardTunnels))
-	}
-	if _, _, active := watcher.counts(); active != 1 {
-		t.Fatalf("watcher active = %d after exhausting retries, want 1", active)
-	}
-
-	// Screen wakes up and network comes back.
-	dialedBefore := len(world.conns)
-	watcher.fire(linkwatch.Change{At: time.Now(), Up: true})
-	state.Wake()
-	if len(world.conns) != dialedBefore+1 || !forward.pending || len(state.forwardTunnels) != 1 {
-		t.Fatalf("after network recovery: dials=%d want %d, forward=%+v tunnels=%d",
-			len(world.conns), dialedBefore+1, *forward, len(state.forwardTunnels))
-	}
-	world.conns[len(world.conns)-1].set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
-	state.Wake()
-	if forward.runner == nil || forward.pending {
-		t.Fatalf("forward did not resume after tunnel reconnected: %+v", *forward)
 	}
 }
 
@@ -239,21 +191,38 @@ func TestLinkChangeDispatchesThroughPostWhenAvailable(t *testing.T) {
 	world, options := newSharingWorld(t)
 	watcher := &linkWatcher{}
 	options.WatchNetworkChanges = watcher.start
+	// Post is called from any goroutine, so the queue it fills is guarded: the
+	// run's session log posts from its own goroutine while the test reads.
+	var postedMu sync.Mutex
 	var posted []func()
-	options.Post = func(fn func()) { posted = append(posted, fn) }
+	options.Post = func(fn func()) {
+		postedMu.Lock()
+		posted = append(posted, fn)
+		postedMu.Unlock()
+	}
 	state := newTestState(t, options)
 	fake := world.connectFirst(t, state)
+	postedMu.Lock()
 	posted = nil
+	postedMu.Unlock()
 
 	watcher.fire(linkwatch.Change{At: time.Now(), Up: true})
-	if len(posted) != 1 {
-		t.Fatalf("posted callbacks = %d, want 1", len(posted))
+	postedMu.Lock()
+	count, first := len(posted), func() func() {
+		if len(posted) == 0 {
+			return nil
+		}
+		return posted[0]
+	}()
+	postedMu.Unlock()
+	if count != 1 || first == nil {
+		t.Fatalf("posted callbacks = %d, want 1", count)
 	}
-	posted[0]()
+	first()
 	waitForVerifies(t, fake, 1)
 }
 
-func TestTurningReconnectOffClearsRevivingForwardAndStopsWatcher(t *testing.T) {
+func TestTurningReconnectOffStopsAWaitingTunnelAndTheWatcher(t *testing.T) {
 	state, world, watcher := linkTestState(t)
 	now := 10 * time.Second
 	state.options.Now = func() time.Duration { return now }
@@ -286,7 +255,7 @@ func TestTurningReconnectOffClearsRevivingForwardAndStopsWatcher(t *testing.T) {
 		t.Fatalf("watcher after turning reconnect off: starts=%d stops=%d, want 1/1", starts, stops)
 	}
 	watcher.waitInactive(t)
-	if forward.reviveTunnel {
-		t.Fatal("reviveTunnel remained set after turning reconnect off")
+	if len(state.forwardTunnels) != 0 {
+		t.Fatalf("tunnels after turning reconnect off = %d, want 0", len(state.forwardTunnels))
 	}
 }

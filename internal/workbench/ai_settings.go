@@ -14,16 +14,18 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/vivaui/viva/gfx"
-	"github.com/vivaui/viva/text"
-	"github.com/vivaui/viva/ui"
 	"motty/internal/ai/cli"
+	"motty/internal/ai/llm"
 	"motty/internal/ai/mcp"
 	"motty/internal/ai/probe"
 	"motty/internal/ai/reasoning"
 	"motty/internal/ai/store"
 	"motty/internal/aiproviderimport"
 	"motty/internal/vault"
+
+	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/text"
+	"github.com/vivaui/viva/ui"
 )
 
 // The assistant's settings section is a part of the Settings page. Its state
@@ -54,6 +56,7 @@ var (
 	hitAISetFormName        = tree.ID(aiSettingsHits, "ai-set-form-name")
 	hitAISetFormURL         = tree.ID(aiSettingsHits, "ai-set-form-url")
 	hitAISetFormModelsURL   = tree.ID(aiSettingsHits, "ai-set-form-models-url")
+	hitAISetFormProxy       = tree.ID(aiSettingsHits, "ai-set-form-proxy")
 	hitAISetFormKey         = tree.ID(aiSettingsHits, "ai-set-form-key")
 	hitAISetFormCLIPath     = tree.ID(aiSettingsHits, "ai-set-form-cli-path")
 	hitAISetConfirmCancel   = tree.ID(aiSettingsHits, "ai-set-confirm-cancel")
@@ -171,6 +174,7 @@ const (
 	aiFormFocusCLIPath
 	aiFormFocusURL
 	aiFormFocusModelsURL
+	aiFormFocusProxy
 	aiFormFocusKey
 )
 
@@ -187,6 +191,7 @@ type aiSettingsUI struct {
 	name           text.Editor
 	baseURL        text.Editor
 	modelsURL      text.Editor
+	proxyURL       text.Editor
 	apiKey         text.Editor
 	cliPath        text.Editor
 	cliAutoPath    string
@@ -194,8 +199,14 @@ type aiSettingsUI struct {
 	authStyle      string // Anthropic only; empty means the API key default
 	apiFormat      string // OpenAI-compatible only; empty means Chat Completions
 	hadKey         bool
-	formErr        string
-	formFocus      aiFormFocus
+	// keySaved says apiKey holds the key read from the vault when the form
+	// opened; emptying such a field removes the saved key. savedKey is that
+	// key, so an unchanged field writes nothing back.
+	keySaved         bool
+	savedKey         string
+	formErr          string
+	formErrSelection ui.TextSelectionState // what the user selected of formErr, to copy it
+	formFocus        aiFormFocus
 	// deleteID is the provider the delete question is about.
 	deleteID string
 
@@ -248,12 +259,13 @@ type aiSettingsUI struct {
 
 	// The provider import dialog. The candidates carry credentials until the
 	// dialog closes or the import ends; only key presence is ever painted.
-	importStep       aiImportStep
-	importSources    []aiproviderimport.SourceInfo
-	importCandidates []aiproviderimport.Candidate
-	importSelected   map[int]bool
-	importErr        string
-	importResult     aiImportResult
+	importStep         aiImportStep
+	importSources      []aiproviderimport.SourceInfo
+	importCandidates   []aiproviderimport.Candidate
+	importSelected     map[int]bool
+	importErr          string
+	importErrSelection ui.TextSelectionState // what the user selected of importErr, to copy it
+	importResult       aiImportResult
 
 	// The reasoning configuration dialog for a model.
 	reasoningModelName  string
@@ -268,7 +280,11 @@ type aiSettingsUI struct {
 	formCLIPath   ui.Field
 	formBaseURL   ui.Field
 	formModelsURL ui.Field
+	formProxyURL  ui.Field
 	formAPIKey    ui.Field
+	// proxyHadPassword says a proxy password is in the vault; leaving the proxy
+	// address unchanged keeps it.
+	proxyHadPassword bool
 	// inputBound says the model-name and step-count fields are bound.
 	inputBound bool
 	// formKeyShown shows the API key instead of its bullets.
@@ -654,11 +670,13 @@ func (state *State) aiImportDialogClick(id gfx.ID) {
 func (state *State) aiCloseDialog() {
 	cfg := &state.ai.cfg
 	cfg.dialog, cfg.editID, cfg.deleteID, cfg.formErr, cfg.hadKey = aiDialogNone, "", "", "", false
+	cfg.keySaved, cfg.savedKey = false, ""
 	cfg.formFocus = aiFormFocusNone
 	cfg.notice = ""
-	cfg.name, cfg.baseURL, cfg.modelsURL, cfg.apiKey = text.Editor{}, text.Editor{}, text.Editor{}, text.Editor{}
+	cfg.name, cfg.baseURL, cfg.modelsURL, cfg.proxyURL, cfg.apiKey = text.Editor{}, text.Editor{}, text.Editor{}, text.Editor{}, text.Editor{}
 	cfg.cliPath, cfg.authStyle, cfg.apiFormat = text.Editor{}, "", ""
 	cfg.cliAutoPath, cfg.cliPathMissing = "", false
+	cfg.proxyHadPassword = false
 	cfg.formKeyShown = false
 	// The import candidates hold credentials in memory; closing the dialog is
 	// also how they are forgotten.
@@ -686,7 +704,8 @@ func (state *State) aiSettingsPointer(event gfx.PointerEvent) (gfx.EventResult, 
 
 func (state *State) aiSettingsScroll(event gfx.ScrollEvent) (gfx.EventResult, bool) {
 	if state.ai.login != nil && state.ai.cfg.dialog == aiDialogCLILogin {
-		state.ai.login.term.screen.Scroll(int(event.StepY(state.cellHeight) / max(state.cellHeight, 1)))
+		_, rows := state.ai.login.term.screen.Size()
+		state.ai.login.term.screen.Scroll(int(event.StepYIn(state.cellHeight, float32(rows)*state.cellHeight) / max(state.cellHeight, 1)))
 		return gfx.EventResult{Handled: true, Repaint: true}, true
 	}
 	return gfx.EventResult{}, false
@@ -739,7 +758,7 @@ func (state *State) aiSettingsKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 	}
 	if event.Key == gfx.KeyEnter && !event.Repeat {
 		switch {
-		case cfg.dialog == aiDialogProvider && (event.Target == hitAISetFormName || event.Target == hitAISetFormURL || event.Target == hitAISetFormModelsURL || event.Target == hitAISetFormKey || event.Target == hitAISetFormCLIPath):
+		case cfg.dialog == aiDialogProvider && (event.Target == hitAISetFormName || event.Target == hitAISetFormURL || event.Target == hitAISetFormModelsURL || event.Target == hitAISetFormProxy || event.Target == hitAISetFormKey || event.Target == hitAISetFormCLIPath):
 			state.aiSubmitProvider()
 			return gfx.EventResult{Handled: true, Repaint: true}, true
 		case cfg.dialog == aiDialogNone && event.Target == hitAISetModelInput:
@@ -764,6 +783,8 @@ func (state *State) aiSettingsEditor(hit gfx.ID) *text.Editor {
 		return &cfg.baseURL
 	case cfg.dialog == aiDialogProvider && hit == hitAISetFormModelsURL && !store.IsCLIKind(cfg.kind):
 		return &cfg.modelsURL
+	case cfg.dialog == aiDialogProvider && hit == hitAISetFormProxy && !store.IsCLIKind(cfg.kind):
+		return &cfg.proxyURL
 	case cfg.dialog == aiDialogProvider && hit == hitAISetFormKey && !store.IsCLIKind(cfg.kind):
 		return &cfg.apiKey
 	}
@@ -881,7 +902,8 @@ func (state *State) aiToggleProvider(index int) {
 }
 
 // aiOpenProviderForm opens the provider dialog for a new provider (id empty)
-// or to edit one. The saved key is never copied into the form.
+// or to edit one. Editing puts the saved key in the field, masked, as the host
+// dialog does with a saved password; the field's eye button shows it.
 func (state *State) aiOpenProviderForm(id string) {
 	cfg := &state.ai.cfg
 	if _, err := state.aiStore(); err != nil {
@@ -895,6 +917,7 @@ func (state *State) aiOpenProviderForm(id string) {
 	// silently shorten such a provider when it is opened for an unrelated edit.
 	cfg.baseURL.Restrict(printableLine, aiproviderimport.MaxURLRunes)
 	cfg.modelsURL.Restrict(printableLine, aiproviderimport.MaxURLRunes)
+	cfg.proxyURL.Restrict(printableLine, aiproviderimport.MaxURLRunes)
 	cfg.apiKey.Restrict(printableLine, 600)
 	cfg.cliPath.Restrict(printableLine, 4096)
 	if id == "" {
@@ -906,12 +929,37 @@ func (state *State) aiOpenProviderForm(id string) {
 		return
 	}
 	cfg.editID, cfg.kind, cfg.hadKey = provider.ID, provider.Kind, provider.HasKey
+	cfg.proxyHadPassword = provider.HasProxyPassword
 	cfg.authStyle, cfg.apiFormat = provider.AuthStyle, provider.APIFormat
 	cfg.name.Insert(provider.Name)
 	cfg.baseURL.Insert(provider.BaseURL)
 	cfg.modelsURL.Insert(provider.ModelsURL)
+	cfg.proxyURL.Insert(provider.ProxyURL)
 	cfg.cliPath.Insert(provider.CLIPath)
+	if provider.HasKey && !store.IsCLIKind(provider.Kind) {
+		state.prefillProviderKey(provider.ID)
+	}
 	state.aiDiscoverCLIPath()
+}
+
+// prefillProviderKey puts a provider's saved key into the open edit form, as the
+// host dialog prefills a saved password: the field is masked, the eye button
+// shows it, and emptying it removes the key. A vault that cannot answer leaves
+// the field empty, which saving reads as "keep what is saved".
+func (state *State) prefillProviderKey(providerID string) {
+	cfg := &state.ai.cfg
+	opened := state.secrets.vault
+	// An empty vault has nothing to read; asking it would still open the key
+	// store for a key that does not exist yet.
+	if opened == nil || opened.Len() == 0 || opened.NeedsConversion() {
+		return
+	}
+	value, found, err := opened.Get(aiKeySecretName(providerID))
+	if err != nil || !found || value == "" {
+		return
+	}
+	cfg.apiKey.Insert(value)
+	cfg.keySaved, cfg.savedKey = true, value
 }
 
 // printableLine accepts what a one-line field may hold: no control characters
@@ -945,11 +993,21 @@ func (state *State) aiSubmitProvider() {
 	name := strings.TrimSpace(cfg.name.String())
 	base := strings.TrimSpace(cfg.baseURL.String())
 	modelsURL := strings.TrimSpace(cfg.modelsURL.String())
+	proxyRaw := strings.TrimSpace(cfg.proxyURL.String())
 	key := strings.TrimSpace(cfg.apiKey.String())
 	cliProvider := store.IsCLIKind(cfg.kind)
+	proxyAddress, proxyPassword, proxyOK := llm.ParseProxyURL(proxyRaw)
 	if cliProvider {
-		base, modelsURL, key = "", "", ""
+		base, modelsURL, proxyRaw, key = "", "", "", ""
+		proxyAddress, proxyPassword, proxyOK = "", "", true
 	}
+	// keepsKey is an empty field on a provider whose saved key the form could
+	// not read (a vault it could not open): that is "keep what is saved", not
+	// "no key". An empty field on a form that showed the key is the user
+	// removing it. keyChanged is false when the field still holds what it was
+	// filled with, so saving leaves the vault alone.
+	keepsKey := !cliProvider && key == "" && cfg.hadKey && !cfg.keySaved
+	keyChanged := key != cfg.savedKey
 	switch {
 	case name == "":
 		cfg.formErr = m.ErrFormName
@@ -963,12 +1021,19 @@ func (state *State) aiSubmitProvider() {
 		cfg.formErr = m.ErrFormModelsURL
 		cfg.formFocus = aiFormFocusModelsURL
 		return
-	case !cliProvider && base == "" && key == "" && !cfg.hadKey:
+	case !cliProvider && !proxyOK:
+		cfg.formErr = m.ErrFormProxyURL
+		cfg.formFocus = aiFormFocusProxy
+		return
+	case !cliProvider && base == "" && key == "" && !keepsKey:
 		cfg.formErr = m.ErrFormKey
 		cfg.formFocus = aiFormFocusKey
 		return
 	}
-	provider := store.Provider{ID: cfg.editID, Name: name, Kind: cfg.kind, BaseURL: base, ModelsURL: modelsURL, APIKey: key, HasKey: key != "", Enabled: true}
+	provider := store.Provider{
+		ID: cfg.editID, Name: name, Kind: cfg.kind, BaseURL: base, ModelsURL: modelsURL,
+		ProxyURL: proxyAddress, APIKey: key, HasKey: key != "", Enabled: true,
+	}
 	if cliProvider {
 		provider.CLIPath = strings.TrimSpace(cfg.cliPath.String())
 		if provider.CLIPath == cfg.cliAutoPath {
@@ -982,28 +1047,57 @@ func (state *State) aiSubmitProvider() {
 	// A new provider, or one reached differently, has models nobody has listed yet.
 	refetch := cfg.editID == ""
 	resetAuth := false
+	old, editing := store.Provider{}, false
 	if cfg.editID == "" {
 		provider.ID = newProviderID()
-	} else if old, ok := state.aiProviderByID(cfg.editID); ok {
+	} else if previous, ok := state.aiProviderByID(cfg.editID); ok {
+		old, editing = previous, true
 		provider.Enabled = old.Enabled
-		if key == "" && !cliProvider {
-			provider.APIKey, provider.HasKey = old.APIKey, old.HasKey // the field is left empty to keep the key
+		if keepsKey {
+			provider.APIKey, provider.HasKey = old.APIKey, old.HasKey
 		}
-		refetch = provider.Kind != old.Kind || provider.BaseURL != old.BaseURL || provider.ModelsURL != old.ModelsURL || provider.APIKey != old.APIKey || provider.CLIPath != old.CLIPath
+		refetch = provider.Kind != old.Kind || provider.BaseURL != old.BaseURL || provider.ModelsURL != old.ModelsURL ||
+			provider.ProxyURL != old.ProxyURL || keyChanged || provider.CLIPath != old.CLIPath
 		resetAuth = cliProvider && (provider.Kind != old.Kind || provider.CLIPath != old.CLIPath)
 	}
-	db, err := state.aiStore()
-	if err == nil && key != "" {
-		err = state.aiSaveKey(provider.ID, key)
+	// A proxy password is a secret like the API key: the URL keeps only the
+	// address and user name, and the password goes to the vault.
+	var proxyChanges []vault.Change
+	if proxyPassword != "" {
+		provider.HasProxyPassword = true
+		proxyChanges = append(proxyChanges, vault.Change{Name: aiProxyPasswordSecretName(provider.ID), Value: proxyPassword})
+	} else if editing && proxyAddress == old.ProxyURL {
+		provider.HasProxyPassword = old.HasProxyPassword
+	} else if editing && old.HasProxyPassword {
+		proxyChanges = append(proxyChanges, vault.Change{Name: aiProxyPasswordSecretName(provider.ID), Delete: true})
 	}
+	db, err := state.aiStore()
 	if err == nil {
-		err = db.SaveProvider(provider)
-		if err != nil && key != "" && cfg.editID == "" {
-			_ = state.secrets.vault.Delete(aiKeySecretName(provider.ID))
+		var changes []vault.Change
+		switch {
+		case keyChanged && key != "":
+			changes = append(changes, vault.Change{Name: aiKeySecretName(provider.ID), Value: key})
+		case keyChanged:
+			// The form showed the saved key and the user emptied it.
+			changes = append(changes, vault.Change{Name: aiKeySecretName(provider.ID), Delete: true})
+		}
+		changes = append(changes, proxyChanges...)
+		commit := func() error { return db.SaveProvider(provider) }
+		switch {
+		case len(changes) == 0:
+			err = commit()
+		case state.secrets.vault == nil:
+			err = errors.New(state.messages.VaultUnavailable)
+		default:
+			err = state.secrets.vault.ApplyWithCommit(changes, commit)
 		}
 	}
 	if err != nil {
-		cfg.formErr = fmt.Sprintf(m.ErrFormSaveFmt, state.aiScrub(err.Error(), key))
+		message := state.aiScrub(err.Error(), key)
+		if proxyPassword != "" {
+			message = strings.ReplaceAll(message, proxyPassword, "***")
+		}
+		cfg.formErr = fmt.Sprintf(m.ErrFormSaveFmt, message)
 		return
 	}
 	if cfg.editID == "" {
@@ -1034,6 +1128,17 @@ func (state *State) aiSaveKey(providerID, key string) error {
 	return nil
 }
 
+// deleteSecretsUntilError deletes the named secrets in order and stops at the
+// first failure, so that a later success cannot hide it.
+func deleteSecretsUntilError(names []string, del func(string) error) error {
+	for _, name := range names {
+		if err := del(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (state *State) aiDeleteProvider(id string) {
 	if state.ai.login != nil && state.ai.login.provider.ID == id {
 		state.aiStopCLILogin()
@@ -1045,13 +1150,20 @@ func (state *State) aiDeleteProvider(id string) {
 	cfg := &state.ai.cfg
 	db, err := state.aiStore()
 	if err == nil {
-		// CLI providers have no API key. Asking for the master password just to
-		// delete one is both surprising and unnecessary.
+		// CLI providers have no API key or proxy password. Asking for the master
+		// password just to delete one is both surprising and unnecessary.
 		provider, hasProvider := state.aiProviderByID(id)
-		if opened := state.secrets.vault; hasProvider && provider.HasKey && opened != nil {
-			// The key goes first, so a failure leaves the provider whole. A locked
-			// vault is opened and the deletion tried again.
-			switch err = opened.Delete(aiKeySecretName(id)); {
+		if opened := state.secrets.vault; hasProvider && opened != nil {
+			var names []string
+			if provider.HasKey {
+				names = append(names, aiKeySecretName(id))
+			}
+			if provider.HasProxyPassword {
+				names = append(names, aiProxyPasswordSecretName(id))
+			}
+			// The secrets go first, so a failure leaves the provider whole. A
+			// locked vault is opened and the deletion tried again.
+			switch err = deleteSecretsUntilError(names, opened.Delete); {
 			case errors.Is(err, vault.ErrNeedsConversion):
 				state.openVaultUnlock(nil, func() { state.aiDeleteProvider(id) })
 				return

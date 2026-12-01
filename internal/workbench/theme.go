@@ -89,7 +89,8 @@ func (state *State) switchLook(theme gfx.Theme, switchState gfx.State, progress 
 // palette is every color the workbench paints with. Switching the theme swaps
 // one pointer; nothing else about painting changes.
 type palette struct {
-	dark bool
+	hideApplicationBackground bool
+	dark                      bool
 
 	shell        gfx.Color // window bar, sidebar and the frame around the workspace
 	workspace    gfx.Color // main content, dialogs
@@ -113,6 +114,12 @@ type palette struct {
 	text  gfx.Color
 	muted gfx.Color
 	faint gfx.Color
+
+	// focus is the keyboard focus ring. It is a neutral gray rather than the
+	// accent ink, as shadcn's ring token is, so a focused control reads as
+	// focused and not as a second primary action; components take it as
+	// theme.Ring.
+	focus gfx.Color
 
 	accent     gfx.Color
 	accentHot  gfx.Color
@@ -161,6 +168,8 @@ var darkPalette = palette{
 	muted: gfx.RGB(158, 168, 182),
 	faint: gfx.RGB(113, 124, 140),
 
+	focus: gfx.RGB(113, 124, 140),
+
 	accent:     gfx.RGB(226, 231, 238),
 	accentHot:  gfx.RGB(255, 255, 255),
 	accentSoft: gfx.RGB(44, 50, 60),
@@ -173,7 +182,7 @@ var darkPalette = palette{
 	cursor: gfx.RGB(226, 231, 238),
 	termFG: gfx.RGB(226, 231, 238),
 	ansi: [16][3]uint8{
-		{84, 82, 78}, {240, 120, 120}, {98, 206, 136}, {232, 192, 72},
+		{11, 14, 19}, {240, 120, 120}, {98, 206, 136}, {232, 192, 72},
 		{110, 160, 240}, {198, 140, 230}, {88, 200, 210}, {218, 215, 209},
 		{122, 118, 111}, {255, 150, 150}, {140, 230, 168}, {245, 214, 110},
 		{150, 190, 255}, {222, 170, 248}, {130, 224, 232}, {240, 238, 233},
@@ -204,6 +213,8 @@ var lightPalette = palette{
 	text:  gfx.RGB(38, 38, 42),
 	muted: gfx.RGB(94, 94, 100),
 	faint: gfx.RGB(134, 134, 140),
+
+	focus: gfx.RGB(134, 134, 140),
 
 	accent:     gfx.RGB(38, 38, 42),
 	accentHot:  gfx.RGB(0, 0, 0),
@@ -340,7 +351,7 @@ func (pal *palette) theme() gfx.Theme {
 	theme.SecondaryForeground = pal.text
 	theme.Accent = pal.surfaceHot
 	theme.AccentForeground = pal.text
-	theme.Ring = pal.accent
+	theme.Ring = pal.focus
 	theme.Success = pal.success
 	theme.Danger = pal.danger
 	if pal.dark {

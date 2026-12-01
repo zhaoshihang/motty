@@ -48,7 +48,7 @@ func TestRemoteContainersRetryWithSudoOnlyAfterUserConfirmation(t *testing.T) {
 	session, _ := state.sessionByIDPointer(state.activeSessionID)
 	connection := &sudoRunnerTestConn{fakeConn: session.conn.(*fakeConn)}
 	connection.run = func(ctx context.Context, command string, limit int) ([]byte, error) {
-		if strings.HasPrefix(command, "docker ps") {
+		if strings.Contains(command, "docker ps") {
 			return []byte(containerFixture), nil
 		}
 		return server.run(ctx, command, limit)
@@ -162,7 +162,7 @@ func TestMonitorRunnerUsesTheSameExplicitPrivilegeAsRemoteTools(t *testing.T) {
 	fake.runCommand = func(context.Context, string, int) ([]byte, error) { return []byte("ordinary"), nil }
 	read := func() string {
 		t.Helper()
-		output, err := monitorRunnerFor(session).RunCommand(context.Background(), "monitor", 128)
+		output, err := commandRunnerFor(session).RunCommand(context.Background(), "monitor", 128)
 		if err != nil {
 			t.Fatal(err)
 		}

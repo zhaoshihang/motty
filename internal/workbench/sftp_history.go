@@ -108,6 +108,7 @@ func (state *State) beginSFTPNavigation(view *sftpView, local bool, directory st
 	nav.reveal, folder.reveal = folder.reveal, sftpReveal{}
 	folder.navigation = nav
 	if !local {
+		view.rename = nil
 		view.remoteSeq++
 		view.preparingID = 0
 		view.preparingPath, view.followUpPath, view.followUpEntries = "", "", nil
@@ -208,7 +209,9 @@ func (state *State) finishSFTPNavigation(view *sftpView, local bool, place sftpP
 	if restore {
 		folder.restorePlace(place)
 	}
-	folder.applyReveal(nav.reveal)
+	if landed, found := folder.applyReveal(nav.reveal); landed {
+		view.revealed = sftpRevealed{sftpReveal: nav.reveal, found: found, local: local}
+	}
 	if w := view.detached; w != nil {
 		side := sideIndex(local)
 		// Same-path refresh keeps its precise offset; navigation restores a place.

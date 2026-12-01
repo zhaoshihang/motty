@@ -12,7 +12,7 @@ import (
 
 // proxySectionUI is what the proxies page's declaration leaves for its paint.
 type proxySectionUI struct {
-	add, batchAdd, batchDelete, batchStart, batchStop, batchClear, empty                        ui.Box
+	add, batchAdd, batchDelete, batchStart, batchStop, batchClear, empty, listBox               ui.Box
 	hubToggle, hubUnbind                                                                        ui.Box
 	addWidth, batchAddWidth, batchDeleteWidth, batchStartWidth, batchStopWidth, batchClearWidth float32
 	hubToggleWidth, hubUnbindWidth                                                              float32
@@ -40,11 +40,9 @@ func (state *State) declareProxiesWorkspace(c ui.C) {
 
 	const (
 		titleLeast = float32(220)
-		gap        = float32(8)
+		gap        = float32(10)
 	)
 	bounds := state.catalogSectionBounds()
-	canAdd := state.canAddJumpRoute()
-	canBatch := state.canBatchAssociateProxies()
 	_, hubSelected := state.selectedBastionHub()
 
 	var (
@@ -102,14 +100,16 @@ func (state *State) declareProxiesWorkspace(c ui.C) {
 	view.draw, view.cardOver = draw, cardOver
 	body := ui.Column(c).Fill().PadSides(12, 18, 0, 18)
 	body.Children(func() {
-		ui.Row(c).MinHeight(58).Gap(gap).MarginSides(0, 0, 12, 0).Items(ui.Center).Children(func() {
+		// Keep the header aligned with the forwards/snippets pages (top-aligned
+		// buttons, same footer band) so switching tabs does not shift content.
+		ui.Row(c).MinHeight(58).Gap(gap).MarginSides(0, 0, 12, 0).Items(ui.Start).Children(func() {
 			ui.Column(c).Grow(1).Gap(3).MarginSides(4, 0, 0, 0).Children(func() {
 				ui.Text(c, messages.ProxyTitle).FontSize(18).Weight(gfx.WeightSemibold).Color(pal.text).Ellipsis()
 				desc := messages.ProxyDescription
 				if checkedCount > 0 {
 					desc = fmt.Sprintf(messages.ProxyBatchSelectedCountFmt, checkedCount)
 				}
-				ui.Paragraph(c, desc, 2).FontSize(metrics.FontSizeS).Color(pal.muted)
+				state.declareCatalogDescription(c, desc)
 			})
 
 			if checkedCount > 0 {
@@ -123,13 +123,13 @@ func (state *State) declareProxiesWorkspace(c ui.C) {
 					view.hubToggle = state.declareButtonSized(c, hitProxyBatchToggleAll, messages.ProxyHubToggleAll, hubToggleIcon, false, false, true, toolbarFont, condensed).Size(hubToggleWidth, toolbarHeight)
 					view.hubUnbind = state.declareButtonSized(c, hitProxyBatchRemove, messages.ProxyHubUnbindAll, hubUnbindIcon, false, true, true, toolbarFont, condensed).Size(hubUnbindWidth, toolbarHeight)
 				}
-				view.batchAdd = state.declareButtonSized(c, hitProxyBatchAdd, messages.ProxyBatchAssociate, batchAddIcon, false, false, canBatch, toolbarFont, condensed).Size(batchAddWidth, toolbarHeight)
-				view.add = state.declareButtonSized(c, hitProxyAdd, messages.ProxyAdd, addIcon, true, false, canAdd, toolbarFont, condensed).Size(addWidth, toolbarHeight)
+				view.batchAdd = state.declareButtonSized(c, hitProxyBatchAdd, messages.ProxyBatchAssociate, batchAddIcon, false, false, true, toolbarFont, condensed).Size(batchAddWidth, toolbarHeight)
+				view.add = state.declareButtonSized(c, hitProxyAdd, messages.ProxyAdd, addIcon, true, false, true, toolbarFont, condensed).Size(addWidth, toolbarHeight)
 			}
 		})
 
 		if len(state.proxies) == 0 {
-			view.empty = state.reserveEmptyPage(c, bounds, messages.ProxyEmpty, messages.ProxyEmptySub, messages.ProxyAdd, hitProxyAdd, iconGlobe, canAdd)
+			view.empty = state.reserveEmptyPage(c, bounds, messages.ProxyEmpty, messages.ProxyEmptySub, messages.ProxyAdd, hitProxyAdd, iconGlobe, true)
 		} else {
 			// 中枢切换分段控制器 Tab 栏（Segmented Control 质感）
 			hubs := state.bastionHubs
@@ -185,8 +185,11 @@ func (state *State) declareProxiesWorkspace(c ui.C) {
 			}
 			// The rows are the page's list. Its height, as the body lays it out,
 			// decides whether the rows overflow and so keep the bar's gutter
-			// clear, exactly as the canvas table did.
-			listHeight := bounds.Height - 123 - 52
+			// clear, exactly as the canvas table did. 141 is the shared catalog
+			// skeleton around the list: 12 top inset + 66 header (25 title + 3
+			// gap + 38 two-line description) + 12 header margin + 1 divider +
+			// 50 footer.
+			listHeight := bounds.Height - 141 - 52
 			if len(hubs) > 0 {
 				listHeight -= 50
 			}
@@ -195,7 +198,8 @@ func (state *State) declareProxiesWorkspace(c ui.C) {
 			headerPad := theme.Metrics.GapItem
 			totalVis, checkedVis := state.proxyVisibleStats()
 			allChecked := totalVis > 0 && totalVis == checkedVis
-			ui.Column(c).Grow(1).Shrink(1).MinHeight(0).Children(func() {
+			listColumn := ui.Column(c).Grow(1).Shrink(1).MinHeight(0)
+			listColumn.Children(func() {
 				header := ui.Row(c).Height(52).Shrink(0).FillWidth().Gap(0).Items(ui.Center)
 				if overflow {
 					header = header.PadSides(0, catalogBarGutter, 0, 0)
@@ -225,9 +229,10 @@ func (state *State) declareProxiesWorkspace(c ui.C) {
 					state.takeProxyListSelection()
 				}
 			})
+			view.listBox = listColumn
 		}
 		ui.Divider(c).Background(pal.line)
-		ui.Row(c).Height(40).PadSides(8, 0, 16, 0).Items(ui.Center).Children(func() {
+		ui.Row(c).Height(50).PadSides(8, 0, 20, 0).Items(ui.Center).Children(func() {
 			ui.Text(c, state.proxyCountText).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(pal.faint)
 		})
 	})
@@ -244,7 +249,7 @@ func (state *State) declareSegmentedHubTab(c ui.C, id gfx.ID, label, countLabel 
 	tabBox := ui.ButtonBase(c, label).Height(32).Radius(radius.control-2).Shrink(0).PadSides(0, 12, 0, 12).Gap(6).Items(ui.Center).
 		Background(fill).
 		HitWith(id, label, gfx.HitOptions{Role: gfx.RoleButton, Selected: selected}).
-		Focus(ui.Look{}.Ring(1.5, pal.accent))
+		Focus(ui.Look{}.Ring(1.5, pal.focus))
 	if !selected {
 		tabBox = tabBox.Hover(ui.Look{}.Background(pal.surface.WithAlpha(0.5))).
 			Pressed(ui.Look{}.Background(pal.surfaceHot))
@@ -452,20 +457,26 @@ func (state *State) declareProxyDialogBody(c ui.C) {
 	column := ui.Column(c).Fill().PadSides(2, 4, 0, 4)
 	column.Children(func() {
 		ui.FormField(c, &editor.targetRow, messages.ProxyFieldTarget).Height(rowHeight).Children(func() {
-			chooser := ui.Combobox(c, &editor.targetChoice, state.proxyTargetChoices(), state.hostPickerName, messages.ProxyFieldTarget).
-				Placeholder(messages.HostPickerSearch).Empty(messages.HostPickerNoMatches).FillWidth()
-			if editor.focusTarget {
-				chooser.AutoFocus()
-				editor.focusTarget = false
-			}
+			ui.Row(c).Fill().Items(ui.Center).Gap(8).Children(func() {
+				chooser := ui.Combobox(c, &editor.targetChoice, state.proxyTargetChoices(), state.hostPickerName, messages.ProxyFieldTarget).
+					Placeholder(messages.HostPickerSearch).Empty(messages.HostPickerNoMatches).Grow(1)
+				if editor.focusTarget {
+					chooser.AutoFocus()
+					editor.focusTarget = false
+				}
+				state.declareProxyNewHostButton(c, hitProxyDialogNewTarget)
+			})
 		})
 		if editor.targetChoice != editor.targetID {
 			state.applyProxyTargetChoice(editor.targetChoice)
 			editor.targetChoice = editor.targetID
 		}
 		ui.FormField(c, &editor.jumpRow, messages.ProxyFieldJump).Height(rowHeight).Children(func() {
-			ui.Combobox(c, &editor.jumpChoice, state.proxyJumpChoices(), state.hostPickerName, messages.ProxyFieldJump).
-				Placeholder(messages.HostPickerSearch).Empty(messages.HostPickerNoMatches).FillWidth()
+			ui.Row(c).Fill().Items(ui.Center).Gap(8).Children(func() {
+				ui.Combobox(c, &editor.jumpChoice, state.proxyJumpChoices(), state.hostPickerName, messages.ProxyFieldJump).
+					Placeholder(messages.HostPickerSearch).Empty(messages.HostPickerNoMatches).Grow(1)
+				state.declareProxyNewHostButton(c, hitProxyDialogNewJump)
+			})
 		})
 		if editor.jumpChoice != editor.jumpID {
 			state.applyProxyJumpChoice(editor.jumpChoice)
@@ -478,7 +489,7 @@ func (state *State) declareProxyDialogBody(c ui.C) {
 				editor.relayBound = true
 			}
 			ui.FormField(c, &editor.relayRow, messages.ProxyFieldRelay).FillWidth().Height(rowHeight).Children(func() {
-				ui.TextFieldID(c, hitProxyDialogRelay, &editor.relayText, messages.ProxyFieldRelay, messages.ProxyRelayPlaceholder)
+				ui.TextField(c, &editor.relayText, messages.ProxyFieldRelay, messages.ProxyRelayPlaceholder, ui.WithID(hitProxyDialogRelay))
 			})
 			ui.Paragraph(c, state.proxyRelayNote(), 2).FontSize(metrics.FontSizeS).Color(state.pal.muted).MarginSides(0, 6, 0, 6)
 		}
@@ -487,6 +498,17 @@ func (state *State) declareProxyDialogBody(c ui.C) {
 		}
 	})
 	column.DrawOver(func(d *ui.DrawContext) { state.paintProxyDialogFields(d.Canvas) })
+}
+
+// declareProxyNewHostButton is the button beside a host combobox that creates
+// the host in place. A dialog opened from a host form has no room to nest
+// another form over the one it came from, so there it offers only saved hosts.
+func (state *State) declareProxyNewHostButton(c ui.C, hit gfx.ID) {
+	if state.proxyEditor.fromHostForm {
+		return
+	}
+	label := state.messages.NewHost
+	ui.Button(c, label).Outline().Shrink(0).Hit(hit, label)
 }
 
 // paintProxyDialogFields paints the route editor's help icon into the slot the

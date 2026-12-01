@@ -62,8 +62,14 @@ func (w *sftpWindow) selectionActions(local bool) []sftpWindowAction {
 		if count == 1 && folder.rows[selected].entry.Mode.IsRegular() {
 			add(hitSFTPEditExternal, iconExternal, m.Tools.ExtEditButton)
 		}
-		add(hitSFTPSend, iconUpload, m.Tools.SendToServer)
+		add(hitSFTPSend, iconSFTPUpload, m.Tools.SendToServer)
 		if count > 0 {
+			if count == 1 {
+				add(hitSFTPRename, iconPencil, m.SFTPRename)
+			}
+			if localChmodEnabled() {
+				add(hitSFTPChmod, iconLock, m.SFTPPermissions)
+			}
 			add(hitSFTPDelete, iconTrash, m.SFTPDelete)
 		}
 		return actions
@@ -76,7 +82,6 @@ func (w *sftpWindow) selectionActions(local bool) []sftpWindowAction {
 			add(hitSFTPEditExternal, iconExternal, m.Tools.ExtEditButton)
 		}
 		add(hitSFTPRename, iconPencil, m.SFTPRename)
-		add(hitSFTPChmod, iconLock, m.SFTPPermissions)
 		if sftpOwnershipAvailable(&w.session, w.view) {
 			add(hitSFTPChown, iconWrench, m.SFTPOwnership)
 		}
@@ -88,6 +93,7 @@ func (w *sftpWindow) selectionActions(local bool) []sftpWindowAction {
 		}
 	}
 	if count > 0 {
+		add(hitSFTPChmod, iconLock, m.SFTPPermissions)
 		add(hitSFTPMove, iconFolderOpen, m.SFTPMove)
 		add(hitSFTPDelete, iconTrash, m.SFTPDelete)
 	}
@@ -175,15 +181,13 @@ func (w *sftpWindow) fileAction(local bool, id gfx.ID) {
 			}
 		}
 	case hitSFTPRename:
-		if !local {
-			w.owner.openSFTPDialog(w.view, sftpDialogRename)
-		}
+		w.owner.beginSFTPRename(w.view)
 	case hitSFTPMove:
 		if !local {
 			w.owner.openSFTPDialog(w.view, sftpDialogMove)
 		}
 	case hitSFTPChmod:
-		if !local {
+		if !local || localChmodEnabled() {
 			w.owner.openSFTPDialog(w.view, sftpDialogChmod)
 		}
 	case hitSFTPChown:

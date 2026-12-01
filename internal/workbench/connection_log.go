@@ -116,6 +116,14 @@ func appendConnectionLog(dst []byte, session *Session) []byte {
 	for _, event := range session.connectionStory {
 		dst = fmt.Appendf(dst, "[%s] %s\n", clockText(int64(max(event.at-origin, 0)/time.Second)), connectionEventText(event))
 	}
+	if trace := session.transferTrace(); len(trace) > 0 {
+		dst = append(dst, "\nLast ZMODEM transfer:\n"...)
+		for _, line := range trace {
+			dst = append(dst, "  "...)
+			dst = append(dst, line...)
+			dst = append(dst, '\n')
+		}
+	}
 	dst = append(dst, "\nTerminal retained text:\n"...)
 	if session.term != nil {
 		dst = session.term.screen.AppendRetainedText(dst)
@@ -243,6 +251,9 @@ func writePrivateAtomic(path string, data []byte) (err error) {
 		}
 	}()
 	if err = file.Chmod(0o600); err != nil {
+		return err
+	}
+	if err = restrictToOwner(temporary); err != nil {
 		return err
 	}
 	if _, err = file.Write(data); err != nil {

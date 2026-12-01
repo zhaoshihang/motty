@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/keymap"
 	"motty/internal/term"
 )
 
@@ -30,6 +31,10 @@ type terminalSelection struct {
 	// between them. It is set by the press that began the selection and kept by
 	// the drags and Shift-clicks that continue it.
 	block bool
+	// copied is the text copy-on-select last put on the clipboard for this
+	// selection, so a right-click does not copy it again over whatever the user
+	// copied since. A selection made another way (Select All) was never copied.
+	copied string
 }
 
 // terminalBlockModifiers is the chord held to start a block selection, by the
@@ -314,19 +319,29 @@ func (state *State) terminalPointer(session *Session, event gfx.PointerEvent) gf
 	linksEnabled := terminal.screen.Modes().Mouse == term.MouseOff && state.terminalLinkOpens(event.Modifiers)
 	switch event.Kind {
 	case gfx.PointerDown:
+		if event.Button == gfx.PointerButtonMiddle {
+			state.terminalMenu.open = false
+			state.pasteIntoTerminal(session)
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
 		if event.Button == gfx.PointerButtonSecondary {
 			if state.terminalRightClickPaste && event.Modifiers&gfx.ModifierShift == 0 && terminal.selection.selected {
+				// The Windows Terminal convention. Without copy-on-select the
+				// right-click is the copy: it consumes the selection, and the
+				// next right-click pastes. With copy-on-select the selection is
+				// already on the clipboard, so the right-click pastes at once.
 				state.terminalMenu.open = false
-				if err := state.options.SetClipboardText(terminal.selection.text(terminal.screen)); err != nil {
-					// A failed copy keeps the selection and pastes nothing, so
-					// nothing is silently replaced; the status line says why.
-					state.status = err.Error()
-				} else {
-					// The selection was copied, so paste it now rather than
-					// making the user right-click a second time. Clearing it
-					// first keeps a plain right-click from copying it again,
-					// and a failed copy above left it for the user to retry.
-					terminal.selection.clear()
+				text := selection.text(terminal.screen)
+				if !state.terminalCopyOnSelect || text != selection.copied {
+					if err := state.options.SetClipboardText(text); err != nil {
+						// A failed copy keeps the selection and pastes nothing,
+						// so nothing is silently replaced; the status line says why.
+						state.status = err.Error()
+						return gfx.EventResult{Handled: true, Repaint: true}
+					}
+				}
+				selection.clear()
+				if state.terminalCopyOnSelect {
 					state.pasteIntoTerminal(session)
 				}
 				return gfx.EventResult{Handled: true, Repaint: true}
@@ -360,6 +375,7 @@ func (state *State) terminalPointer(session *Session, event gfx.PointerEvent) gf
 			result := gfx.EventResult{Handled: true, Repaint: true}
 			if state.terminalCopyOnSelect {
 				result.ClipboardText = selection.text(terminal.screen)
+				selection.copied = result.ClipboardText
 			}
 			return result
 		}
@@ -424,8 +440,15 @@ func (state *State) terminalPointer(session *Session, event gfx.PointerEvent) gf
 			changed = selection.dismiss() || changed
 			if event.Kind == gfx.PointerUp && linksEnabled && event.Button == gfx.PointerButtonPrimary {
 				var linkChanged bool
+				pressed := terminal.links.pressing
 				target, open, linkChanged = terminal.links.release(terminal.screen, linkPosition)
 				changed = changed || linkChanged
+				// Underlined text that names a file stands in for the link a
+				// program could not make; only the modifier click takes it, as a
+				// plain click on underlined text may mean nothing of the kind.
+				if !pressed && event.Modifiers == keymap.Primary && state.openUnderlinedFile(session, position) {
+					changed = true
+				}
 			}
 			// A link the click opens is not also a cursor move.
 			if !open && !state.terminalInputClickOff && terminalInputClick(event) && state.moveInputCursor(session, position) {
@@ -444,6 +467,7 @@ func (state *State) terminalPointer(session *Session, event gfx.PointerEvent) gf
 		result := gfx.EventResult{Handled: true, Repaint: changed}
 		if state.terminalCopyOnSelect && selection.selected {
 			result.ClipboardText = selection.text(terminal.screen)
+			selection.copied = result.ClipboardText
 		}
 		return result
 	}
@@ -510,6 +534,18 @@ func (state *State) stepSelectionScroll(terminal *terminal, now time.Duration) {
 	}
 	selection.edge.last, selection.edge.stepped = next, true
 	selection.extendUnit(terminal.screen, terminal.screen.PointAt(term.Position{Row: row, Column: edge.column}))
+}
+
+// pointerCursor is the pointer over the grid. It is text the user selects, so
+// the I-beam, as over any terminal; a program that asked for mouse reports
+// (a multiplexer, a full-screen interface) owns the clicks and the pointer
+// over it is the default arrow. A part painted over the control (the
+// scrollbar, the accept-suggestion badge) declares its own.
+func (terminal *terminal) pointerCursor() gfx.PointerCursor {
+	if terminal.screen.Modes().Mouse != term.MouseOff {
+		return gfx.PointerCursorDefault
+	}
+	return gfx.PointerCursorText
 }
 
 func (state *State) terminalMousePointer(session *Session, event gfx.PointerEvent, position term.Position) (gfx.EventResult, bool) {

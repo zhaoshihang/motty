@@ -40,6 +40,10 @@ func (s *pictureOnly) Bells() int                                               
 func (s *pictureOnly) SetActive(bool)                                           {}
 func (s *pictureOnly) Close() error                                             { s.once.Do(func() { close(s.done) }); return nil }
 
+func (s *pictureOnly) Snapshot(dst []byte) ([]byte, int, int) {
+	return append(dst[:0], make([]byte, 64*32*4)...), 64, 32
+}
+
 // rdpState opens an RDP host whose "server" presents the certificate that
 // *certificate holds when it is dialed, through the real certificate question,
 // and records what the opener was asked.
@@ -134,12 +138,12 @@ func TestRDPConsoleSessionIsAnRDPOnlySwitch(t *testing.T) {
 	state := newTestState(t, testOptions(t))
 	state.openHostDialog()
 	state.editor.setProtocol(protocolVNC)
-	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1000})
+	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1100})
 	if _, ok := hitByID(canvas, hitDialogConsole); ok {
 		t.Fatal("a VNC host was offered a console session")
 	}
 	state.editor.setProtocol(protocolRDP)
-	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1000})
+	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1100})
 	if _, ok := hitByID(canvas, hitDialogConsole); !ok {
 		t.Fatal("an RDP host was not offered a console session")
 	}
@@ -171,12 +175,12 @@ func TestRDPStandardSecurityIsAnRDPOnlySwitch(t *testing.T) {
 	state := newTestState(t, testOptions(t))
 	state.openHostDialog()
 	state.editor.setProtocol(protocolVNC)
-	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1000})
+	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1100})
 	if _, ok := hitByID(canvas, hitDialogStandardSecurity); ok {
 		t.Fatal("a VNC host was offered standard RDP security")
 	}
 	state.editor.setProtocol(protocolRDP)
-	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1000})
+	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1100})
 	if _, ok := hitByID(canvas, hitDialogStandardSecurity); !ok {
 		t.Fatal("an RDP host was not offered standard RDP security")
 	}
@@ -208,12 +212,12 @@ func TestRDPLegacyTLSIsAnRDPOnlySwitch(t *testing.T) {
 	state := newTestState(t, testOptions(t))
 	state.openHostDialog()
 	state.editor.setProtocol(protocolVNC)
-	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1000})
+	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1100})
 	if _, ok := hitByID(canvas, hitDialogLegacyTLS); ok {
 		t.Fatal("a VNC host was offered legacy TLS")
 	}
 	state.editor.setProtocol(protocolRDP)
-	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1000})
+	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1100})
 	if _, ok := hitByID(canvas, hitDialogLegacyTLS); !ok {
 		t.Fatal("an RDP host was not offered legacy TLS")
 	}
@@ -410,14 +414,14 @@ func TestRDPRemoteAudioIsAnRDPOnlySwitch(t *testing.T) {
 	state := newTestState(t, testOptions(t))
 	state.openHostDialog()
 	state.editor.setProtocol(protocolVNC)
-	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1000})
+	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1100})
 	if _, ok := hitByID(canvas, hitDialogRemoteAudio); ok {
 		t.Fatal("a VNC host was offered remote audio")
 	}
 
 	// A new RDP host plays the server's sound.
 	state.editor.setProtocol(protocolRDP)
-	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1000})
+	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1100})
 	if _, ok := hitByID(canvas, hitDialogRemoteAudio); !ok {
 		t.Fatal("an RDP host was not offered remote audio")
 	}
@@ -444,7 +448,7 @@ func TestRDPRemoteAudioIsAnRDPOnlySwitch(t *testing.T) {
 	// Turning it off is saved with the host.
 	state.openHostDialog()
 	state.editor.setProtocol(protocolRDP)
-	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1000})
+	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1100})
 	state.Click(hitDialogRemoteAudio)
 	typeInto(state, hitDialogLabel, "Quiet")
 	typeInto(state, hitDialogAddress, "quiet.example.com")
@@ -464,5 +468,161 @@ func TestRDPRemoteAudioIsAnRDPOnlySwitch(t *testing.T) {
 	var restored Host
 	if !restored.applyTransport(quiet.transport()) || !restored.NoAudio {
 		t.Fatalf("restored = %+v", restored)
+	}
+}
+
+// Microphone forwarding is an RDP-only switch and is off by default:
+// existing hosts keep it off until turned on.
+func TestRDPMicrophoneIsAnRDPOnlySwitch(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.openHostDialog()
+	state.editor.setProtocol(protocolVNC)
+	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1100})
+	if _, ok := hitByID(canvas, hitDialogMicrophone); ok {
+		t.Fatal("a VNC host was offered microphone forwarding")
+	}
+
+	// A new RDP host leaves microphone forwarding off by default.
+	state.editor.setProtocol(protocolRDP)
+	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1100})
+	if _, ok := hitByID(canvas, hitDialogMicrophone); !ok {
+		t.Fatal("an RDP host was not offered microphone forwarding")
+	}
+	typeInto(state, hitDialogLabel, "MutedMic")
+	typeInto(state, hitDialogAddress, "muted-mic.example.com")
+	typeInto(state, hitDialogUser, `CORP\alice`)
+	state.Click(hitDialogSubmit)
+	if state.modal != modalNone || state.dialogError != "" {
+		t.Fatalf("submit: modal=%d error=%q", state.modal, state.dialogError)
+	}
+	index := state.hostIndexByEndpoint(Host{Protocol: protocolRDP, Address: "muted-mic.example.com", User: `CORP\alice`, Port: 3389})
+	if index < 0 {
+		t.Fatal("the RDP host was not added")
+	}
+	if muted := state.hosts[index]; muted.Microphone {
+		t.Fatal("a new RDP host had microphone forwarding enabled by default")
+	} else {
+		var restored Host
+		if !restored.applyTransport(muted.transport()) || restored.Microphone {
+			t.Fatalf("restored = %+v", restored)
+		}
+	}
+
+	// Turning it on is saved with the host and survives incremental persistence.
+	state.openHostDialog()
+	state.editor.setProtocol(protocolRDP)
+	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1100})
+	state.Click(hitDialogMicrophone)
+	typeInto(state, hitDialogLabel, "LiveMic")
+	typeInto(state, hitDialogAddress, "live-mic.example.com")
+	typeInto(state, hitDialogUser, `CORP\alice`)
+	state.Click(hitDialogSubmit)
+	if state.modal != modalNone || state.dialogError != "" {
+		t.Fatalf("submit: modal=%d error=%q", state.modal, state.dialogError)
+	}
+	index = state.hostIndexByEndpoint(Host{Protocol: protocolRDP, Address: "live-mic.example.com", User: `CORP\alice`, Port: 3389})
+	if index < 0 {
+		t.Fatal("the microphone RDP host was not added")
+	}
+	live := state.hosts[index]
+	if !live.Microphone {
+		t.Fatal("the microphone switch was not saved with the host")
+	}
+	var restored Host
+	if !restored.applyTransport(live.transport()) || !restored.Microphone {
+		t.Fatalf("restored = %+v", restored)
+	}
+}
+
+// Using all monitors is an RDP-only switch, off by default, saved with the host.
+func TestRDPAllMonitorsIsAnRDPOnlySwitchSavedWithTheHost(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.openHostDialog()
+	state.editor.setProtocol(protocolVNC)
+	canvas, _ := paintAt(state, gfx.Size{Width: 1200, Height: 1100})
+	if _, ok := hitByID(canvas, hitDialogAllMonitors); ok {
+		t.Fatal("a VNC host was offered all monitors")
+	}
+	state.editor.setProtocol(protocolRDP)
+	canvas, _ = paintAt(state, gfx.Size{Width: 1200, Height: 1100})
+	if _, ok := hitByID(canvas, hitDialogAllMonitors); !ok {
+		t.Fatal("an RDP host was not offered all monitors")
+	}
+	if state.editor.allMonitors {
+		t.Fatal("a new RDP host uses all monitors by default")
+	}
+	state.Click(hitDialogAllMonitors)
+	typeInto(state, hitDialogLabel, "Wide")
+	typeInto(state, hitDialogAddress, "wide.example.com")
+	typeInto(state, hitDialogUser, `CORP\alice`)
+	state.Click(hitDialogSubmit)
+	if state.modal != modalNone || state.dialogError != "" {
+		t.Fatalf("submit: modal=%d error=%q", state.modal, state.dialogError)
+	}
+	index := state.hostIndexByEndpoint(Host{Protocol: protocolRDP, Address: "wide.example.com", User: `CORP\alice`, Port: 3389})
+	if index < 0 || !state.hosts[index].AllMonitors {
+		t.Fatal("the all monitors switch was not saved with the host")
+	}
+	var restored Host
+	if !restored.applyTransport(state.hosts[index].transport()) || !restored.AllMonitors {
+		t.Fatalf("restored = %+v", restored)
+	}
+}
+
+// rdpPasswordState opens an RDP host whose server asks for the certificate
+// and then the password, in the order the real handshake does, and accepts
+// whatever password it is given.
+func rdpPasswordState(t *testing.T) (*State, *Session, Host) {
+	t.Helper()
+	_, options := newWorld(t)
+	state := newTestState(t, options)
+	state.options.Invalidate = func() {}
+	state.connectionReconnect = reconnectOff
+	state.dialDesktop = func(_ context.Context, request desktopRequest) (desktop.Session, error) {
+		if err := request.Verify("win.example.com:3389", []byte("certificate")); err != nil {
+			return nil, err
+		}
+		if _, err := request.Ask(); err != nil {
+			return nil, err
+		}
+		return newPictureOnly(), nil
+	}
+	host := addStreamHost(state, Host{Label: "Win", Address: "win.example.com", User: "administrator", Protocol: protocolRDP})
+	openHost(state)
+	session, _ := state.sessionByIDPointer(state.activeSessionID)
+	return state, session, host
+}
+
+func TestRDPPasswordSavedAtThePromptAnswersTheNextConnection(t *testing.T) {
+	state, session, host := rdpPasswordState(t)
+	waitUntil(t, state, "the certificate question", func() bool { return state.modal == modalHostKey })
+	state.Click(hitHostKeyTrust)
+	waitUntil(t, state, "the password question", func() bool { return state.modal == modalPassword })
+	state.secrets.save = true
+	state.passwordFields[0].Insert("hunter2")
+	state.submitPassword()
+	waitUntil(t, state, "the picture", func() bool { return session.phase == sshconn.PhaseConnected })
+	name := hostSecretName(host.CatalogID, hostPasswordPart)
+	waitUntil(t, state, "the saved password", func() bool {
+		_, found, err := state.secrets.vault.Get(name)
+		return err == nil && found
+	})
+	if value, _, _ := state.secrets.vault.Get(name); value != "hunter2" {
+		t.Fatalf("saved %q", value)
+	}
+	// The save is answered where the user can see it: the main window does not
+	// paint state.status.
+	if len(state.fileNotices.items) == 0 {
+		t.Fatal("saving the password told the user nothing they can see")
+	}
+	// The next connection to the host answers its own password question.
+	state.closeSession(session.ID)
+	openHost(state)
+	again, _ := state.sessionByIDPointer(state.activeSessionID)
+	waitUntil(t, state, "the second connection", func() bool {
+		return state.modal == modalPassword || again.phase == sshconn.PhaseConnected
+	})
+	if state.modal == modalPassword {
+		t.Fatal("the saved RDP password was asked for again")
 	}
 }

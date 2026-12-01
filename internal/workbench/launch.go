@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,6 +17,7 @@ import (
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
+	"motty/internal/netclient"
 	"motty/internal/update"
 )
 
@@ -42,11 +44,13 @@ var (
 
 var (
 	hitSettingsLoginToggle        = tree.ID(launchHits, "settings-login")
+	hitSettingsTrayIconToggle     = tree.ID(launchHits, "settings-tray-icon")
 	hitSettingsExplorerMenuToggle = tree.ID(launchHits, "settings-explorer-menu")
 	hitSettingsExplorerMenuModern = tree.ID(launchHits, "settings-explorer-menu-modern")
 	hitUpdateAddress              = tree.ID(launchHits, "settings-update-address")
-	hitUpdateAddressSave         = tree.ID(launchHits, "settings-update-address-save")
+	hitUpdateAddressSave          = tree.ID(launchHits, "settings-update-address-save")
 	hitSettingsUpdateCheck       = tree.ID(launchHits, "settings-update-check")
+	hitSettingsUpdateDirectRetry = tree.ID(launchHits, "settings-update-direct-retry")
 	hitSettingsUpdateDownload    = tree.ID(launchHits, "settings-update-download")
 	hitUpdateNoticeAction        = tree.ID(launchHits, "update-notice-action")
 	hitUpdateToolbar             = tree.ID(launchHits, "update-toolbar")
@@ -119,6 +123,9 @@ func (state *State) Launch(args []string) {
 	args = append([]string(nil), args...)
 	state.aiPost(func(state *State) {
 		state.launchBacklog = append(state.launchBacklog, args)
+		if state.appAccessBlocked() && state.options.Raise != nil && !slices.Contains(args, "--background") {
+			state.options.Raise()
+		}
 		state.runLaunches()
 	})
 }
@@ -147,10 +154,17 @@ func (state *State) runLaunches() bool {
 }
 
 func (state *State) launchReady() bool {
-	return state.modal == modalNone && state.knownHosts.action == knownHostsActionNone
+	return !state.appAccessBlocked() && state.modal == modalNone && state.knownHosts.action == knownHostsActionNone
 }
 
 func (state *State) openLaunch(args []string) {
+	if shell, ok := ParseElevatedTerminal(args); ok && state.elevated {
+		if state.options.Raise != nil {
+			state.options.Raise()
+		}
+		state.openElevatedShell(shell)
+		return
+	}
 	if len(args) > 0 && args[0] == "--local-dir" {
 		if state.options.Raise != nil {
 			state.options.Raise()
@@ -199,7 +213,7 @@ func (state *State) openLaunch(args []string) {
 	}
 	parsed, err := parseConnection(text)
 	if err != nil {
-		state.activeSection = sectionHosts
+		state.setActiveSection(sectionHosts)
 		if errors.Is(err, errUnsupportedLink) {
 			state.status = state.messages.Tools.LaunchFTPUnsupported
 		} else {
@@ -319,10 +333,11 @@ const (
 
 type updateState struct {
 	checking              bool
+	proxyFailed           bool
+	direct                bool
 	source                update.Source
 	address, addressDraft string
 	addressInvalid        bool
-
 	// checkSerial names the check whose answer is still wanted; a source change
 	// invalidates the one in flight.
 	checkSerial int
@@ -350,7 +365,13 @@ func (state *State) settingsLoginEnabled() bool {
 // paintLoginSetting is the start-at-login row, in the first group of the page.
 func (state *State) paintLoginSetting(page *settingsPage) {
 	m := state.messages.Tools
-	page.toggleRow(m.GeneralLogin, m.GeneralLoginDescription, state.loginOn, hitSettingsLoginToggle)
+	page.toggleRow(m.GeneralLogin, "", state.loginOn, hitSettingsLoginToggle)
+}
+
+// paintTrayIconSetting is the status-area icon row, under start at login.
+func (state *State) paintTrayIconSetting(page *settingsPage) {
+	m := state.messages.Tools
+	page.toggleRow(m.GeneralTrayIcon, m.GeneralTrayIconDescription, !state.trayIconOff, hitSettingsTrayIconToggle)
 }
 
 // initExplorerMenu queries the Windows Explorer menu state in the background.
@@ -420,7 +441,7 @@ func (state *State) paintUpdateRows(page *settingsPage) {
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				ui.Text(c, m.GeneralUpdateAddress).Color(state.pal.text).FontSize(metrics.FontSizeM)
 				ui.Row(c).FillWidth().Gap(8).Items(ui.Center).Children(func() {
-					field := ui.TextFieldID(c, hitUpdateAddress, &state.update.addressDraft, m.GeneralUpdateAddress, "https://github.com/owner/repo").Grow(1).Basis(0)
+					field := ui.TextField(c, &state.update.addressDraft, m.GeneralUpdateAddress, "https://github.com/owner/repo", ui.WithID(hitUpdateAddress)).Grow(1).Basis(0)
 					if field.Changed() {
 						state.update.addressInvalid = false
 					}
@@ -440,6 +461,9 @@ func (state *State) paintUpdateRows(page *settingsPage) {
 		description = state.update.text
 	}
 	actions := []components.ButtonAction{{ID: hitSettingsUpdateCheck, Label: m.GeneralUpdateCheck, Variant: components.ButtonOutline, Disabled: state.update.checking}}
+	if state.update.proxyFailed && !state.update.checking {
+		actions = append(actions, components.ButtonAction{ID: hitSettingsUpdateDirectRetry, Label: m.GeneralUpdateDirectRetry, Variant: components.ButtonOutline})
+	}
 	if state.update.available {
 		label := m.GeneralUpdateDownload
 		if state.canInstallUpdate() {
@@ -530,6 +554,12 @@ func (state *State) clickLaunchSettings(id gfx.ID) bool {
 			state.update.address, state.update.addressDraft = address, address
 			state.changeUpdateSource()
 		}
+	case hitSettingsTrayIconToggle:
+		state.trayIconOff = !state.trayIconOff
+		if state.options.SetTrayIcon != nil {
+			state.options.SetTrayIcon(!state.trayIconOff)
+		}
+		state.save()
 	case hitSettingsUpdateStartToggle:
 		state.updateAtStart = !state.updateAtStart
 		if state.updateAtStart {
@@ -540,6 +570,8 @@ func (state *State) clickLaunchSettings(id gfx.ID) bool {
 		state.save()
 	case hitSettingsUpdateCheck:
 		state.checkForUpdates(true)
+	case hitSettingsUpdateDirectRetry:
+		state.checkForUpdatesDirect(true)
 	case hitSettingsDiagnostics:
 		state.openExportDiagnostics()
 	case hitUpdateNoticeAction, hitUpdateToolbar:
@@ -610,6 +642,14 @@ func (state *State) stopUpdateCheck() {
 }
 
 func (state *State) checkForUpdates(asked bool) {
+	state.checkForUpdatesWithClient(asked, false)
+}
+
+func (state *State) checkForUpdatesDirect(asked bool) {
+	state.checkForUpdatesWithClient(asked, true)
+}
+
+func (state *State) checkForUpdatesWithClient(asked bool, direct bool) {
 	if state.update.checking {
 		return
 	}
@@ -623,6 +663,10 @@ func (state *State) checkForUpdates(asked bool) {
 	if asked {
 		state.update.text = state.messages.Tools.UpdateChecking
 	}
+	var client *http.Client
+	if direct {
+		client = netclient.DirectClient(30 * time.Second)
+	}
 	check := state.options.CheckUpdate
 	if check == nil {
 		pkg := update.PackageArchive
@@ -630,14 +674,14 @@ func (state *State) checkForUpdates(asked bool) {
 			pkg = state.options.Updater.Package()
 		}
 		source, address := state.update.source, state.update.address
-		check = func() (update.Release, error) {
+		check = func(client *http.Client) (update.Release, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), update.CheckBudget)
 			defer cancel()
-			return update.CheckPackageFrom(ctx, nil, runtime.GOOS, updateArch(), pkg, source, address)
+			return update.CheckPackageFrom(ctx, client, runtime.GOOS, updateArch(), pkg, source, address)
 		}
 	}
 	go func() {
-		release, err := check()
+		release, err := check(client)
 		state.aiPost(func(state *State) {
 			if state.closed || serial != state.update.checkSerial {
 				return // the window is gone, or the source changed under it
@@ -646,18 +690,30 @@ func (state *State) checkForUpdates(asked bool) {
 			m := state.messages.Tools
 			switch {
 			case errors.Is(err, update.ErrNoRelease):
+				state.update.proxyFailed = false
+				state.update.direct = false
 				if asked {
 					state.update.text = m.UpdateNoReleaseText
 				} else {
 					state.update.text = ""
 				}
 			case err != nil:
+				// The retry bypasses the proxy, so it is offered only beside a
+				// failure the user asked about and can read, never after a
+				// silent startup check.
+				state.update.direct = false
+				state.update.proxyFailed = asked && netclient.IsProxyUnavailable(err)
 				if asked {
 					state.update.text = fmt.Sprintf(m.UpdateFailedFmt, err)
+					if state.update.proxyFailed {
+						state.update.text += " " + m.GeneralUpdateDirectRetryNote
+					}
 				} else {
 					state.update.text = ""
 				}
 			case update.Newer(update.Current, release.Version):
+				state.update.proxyFailed = false
+				state.update.direct = direct
 				state.update.release, state.update.available = release, true
 				state.update.notes = updateNotes{text: release.Notes}
 				state.update.text = fmt.Sprintf(m.UpdateAvailableFmt, release.Version)
@@ -678,6 +734,8 @@ func (state *State) checkForUpdates(asked bool) {
 					state.announceUpdate(release.Version)
 				}
 			default:
+				state.update.proxyFailed = false
+				state.update.direct = false
 				state.update.available = false
 				if asked {
 					state.update.text = fmt.Sprintf(m.UpdateLatestFmt, update.Current)
@@ -705,6 +763,8 @@ func (state *State) changeUpdateSource() {
 	inDialog := state.modal == modalUpdate
 	state.update.checkSerial++
 	state.update.checking = false
+	state.update.proxyFailed = false
+	state.update.direct = false
 	state.update.available = false
 	state.update.release = update.Release{}
 	state.update.offer = false
@@ -736,6 +796,8 @@ func protocolName(protocol hostProtocol) string {
 		return "VNC"
 	case protocolRDP:
 		return "RDP"
+	case protocolWSL:
+		return "WSL"
 	}
 	return "SSH"
 }

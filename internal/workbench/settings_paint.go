@@ -1,6 +1,8 @@
 package workbench
 
 import (
+	"strconv"
+
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
@@ -19,7 +21,22 @@ const (
 	settingsValueMax = float32(180)
 	// settingsChoiceMax is the largest number of options a choice row offers.
 	settingsChoiceMax = 4
+	// settingsWordsMin is the room a row's name and explanation need beside its
+	// control; a row that would leave them less puts the control under them.
+	settingsWordsMin = float32(150)
+	// settingsNarrowArea is the width of the content beside the category list
+	// below which the page's side margins shrink to half.
+	settingsNarrowArea = float32(480)
 )
+
+// settingsPageMargin is the page's margin on each side: a narrow window (the
+// assistant open beside the settings) keeps the room for the rows.
+func settingsPageMargin(areaWidth float32) float32 {
+	if areaWidth < settingsNarrowArea {
+		return 16
+	}
+	return 32
+}
 
 // settingsControlKind is how a recorded control is painted.
 type settingsControlKind uint8
@@ -103,11 +120,17 @@ const settingsWorkspacePart = "settings-workspace"
 func (state *State) settingsWorkspaceBounds(window gfx.Rect) gfx.Rect {
 	chrome := &state.chrome
 	left := state.toolbarDockSideReserveFor(true, false)
+	rail := state.navigationRailWidth()
+	if rail == 0 {
+		// Without the sidebar the card keeps the same margin on both sides.
+		rail = chrome.shellCardRight
+	}
+	left += chrome.shellCardAssistant
 	return gfx.Rect{
-		X:      left + navigationWidth,
+		X:      left + rail,
 		Y:      windowBarHeight,
-		Width:  max(window.Width-left-navigationWidth-chrome.shellCardRight, 0),
-		Height: max(window.Height-windowBarHeight-state.toolbarDockBottomReserve(false)-sectionCardMargin, 0),
+		Width:  max(window.Width-left-rail-chrome.shellCardRight, 0),
+		Height: max(window.Height-windowBarHeight-state.toolbarDockBottomReserve(false)-state.sectionCardBottom(), 0),
 	}.Inset(gfx.All(workspaceBorder))
 }
 
@@ -152,7 +175,8 @@ func (state *State) declareSettingsWorkspace(c ui.C) {
 	}
 
 	view.controls, view.actions, view.colors = view.controls[:0], view.actions[:0], view.colors[:0]
-	page := settingsPage{state: state, c: c, width: min(settingsColumnMax, max(areaWidth-64, 0)), rowHeight: settingsRowHeight}
+	margin := settingsPageMargin(areaWidth)
+	page := settingsPage{state: state, c: c, width: min(settingsColumnMax, max(areaWidth-2*margin, 0)), rowHeight: settingsRowHeight}
 	// The wheel in settings.go owns the targets; each area starts at the value
 	// the page shows on the way to one, and the paint clamps the target
 	// afterwards.
@@ -161,9 +185,14 @@ func (state *State) declareSettingsWorkspace(c ui.C) {
 		ui.Row(c).Fill().Children(func() {
 			page.nav(navWidth, searching)
 			ui.Column(c).Width(1).FillHeight().Background(withAlpha(pal.line, 0.8))
-			page.scroll = ui.ScrollAt(c, view.pageShown).Grow(1).Basis(0).Items(ui.Center)
+			// The page draws its own bar, and the press on the page's empty room
+			// is the viewport's: the arrows and Home/End page it from there.
+			page.scroll = ui.ScrollAt(c, view.pageShown).Grow(1).Basis(0).Items(ui.Center).
+				Scrollbars().ScrollbarSize(catalogBarGutter).
+				ScrollbarIDs(hitSettingsPageBar, gfx.ID{}).ScrollbarLabels(title, "").
+				HitWith(hitSettingsViewport, title, gfx.HitOptions{Role: gfx.RoleGroup, SkipTab: true})
 			page.scroll.Children(func() {
-				ui.Column(c).FillWidth().MaxWidth(settingsColumnMax).MarginSides(settingsPageTop, 32, settingsPageBottom, 32).Children(func() {
+				ui.Column(c).FillWidth().MaxWidth(settingsColumnMax).MarginSides(settingsPageTop, margin, settingsPageBottom, margin).Children(func() {
 					page.header(title, searching)
 					if searching {
 						state.paintSettingsResults(&page)
@@ -206,6 +235,11 @@ func (state *State) paintSettingsDetails(canvas *gfx.Canvas) {
 		view.navMotion = gfx.Motion{}
 		canvas.RequestFrame()
 	}
+	// A press on a bar moved the area's own offset, which the page owns and
+	// would otherwise overwrite from its target on the next declaration: take
+	// the offset the pointer gave it, so the thumb and the page stay together.
+	state.adoptSettingsBarDrag(canvas, page.scroll, &state.settingsScroll, &view.pageMotion)
+	state.adoptSettingsBarDrag(canvas, page.navList, &view.navScroll, &view.navMotion)
 	state.paintSettingsControls(canvas)
 
 	if page.anchored {
@@ -221,6 +255,23 @@ func (state *State) paintSettingsDetails(canvas *gfx.Canvas) {
 		view.jumped = false
 		canvas.RequestFrame()
 	}
+}
+
+// adoptSettingsBarDrag takes the offset a press on one of the page's bars gave
+// its scroll area, for a page that keeps its own offsets: without it the next
+// declaration would put the bar back where the page was. A drag is the reader's
+// own placement, so it lands at once rather than as a wheel's glide.
+func (state *State) adoptSettingsBarDrag(canvas *gfx.Canvas, area ui.Box, target *float32, motion *gfx.Motion) {
+	if !area.Valid() {
+		return
+	}
+	bar := area.ScrollState()
+	if !bar.Dragging() || bar.Offset == *target {
+		return
+	}
+	*target = bar.Offset
+	*motion = gfx.Motion{}
+	canvas.RequestFrame()
 }
 
 // paintSettingsControls paints the controls the page recorded into their slots,
@@ -258,6 +309,8 @@ func (page *settingsPage) header(title string, searching bool) {
 			return
 		}
 		switch page.state.settingsCategory {
+		case settingsGeneral, settingsAppearance, settingsTerminal, settingsConnection, settingsFiles:
+			page.headerButtons(components.ButtonAction{ID: hitSettingsRestoreDefaults, Label: page.state.messages.SettingsRestoreDefaults, Variant: components.ButtonOutline})
 		case settingsShortcuts:
 			messages := page.state.messages
 			page.headerButtons(
@@ -319,9 +372,14 @@ func (state *State) paintGeneralSettings(page *settingsPage) {
 						state.save()
 					}
 				})
-			settingsChoiceRow(page, messages.SettingsTabDoubleClick, messages.SettingsTabDoubleClickDescription, &state.tabDoubleClick, settingsTabDoubleClickChoices[:], state.settingsTabDoubleClickLabel,
-				func() { state.save() }, nil)
-			page.toggleRow(messages.SettingsTabNumbers, messages.SettingsTabNumbersDescription, state.tabNumbers, hitSettingsTabNumbers)
+			// The choice shows the interface in effect; choosing the other one asks
+			// first, so the row only moves once the switch is confirmed.
+			terminalOnly := state.terminalOnly
+			settingsChoiceRow(page, messages.SettingsInterface, "", &terminalOnly, settingsInterfaceChoices[:], state.settingsInterfaceLabel,
+				func() { state.chooseTerminalOnly(terminalOnly) }, nil)
+			settingsSelectRow(page, messages.SettingsTabDoubleClick, "", &state.tabDoubleClick, settingsTabDoubleClickChoices[:], state.settingsTabDoubleClickLabel, nil,
+				func() { state.save() })
+			page.toggleRow(messages.SettingsTabNumbers, "", state.tabNumbers, hitSettingsTabNumbers)
 			numberKey := state.tabNumberChoice()
 			settingsChoiceRow(page, messages.SettingsTabNumberKeys, messages.SettingsTabNumberKeysDescription, &numberKey, tabNumberChoices[:], state.tabNumberChoiceLabel,
 				func() { state.setTabNumberModifier(numberKey.id()); state.save() }, nil)
@@ -332,18 +390,25 @@ func (state *State) paintGeneralSettings(page *settingsPage) {
 			if state.options.ExplorerMenu != nil {
 				state.paintExplorerMenuSetting(page)
 			}
+			if state.options.SetTrayIcon != nil {
+				state.paintTrayIconSetting(page)
+			}
 			if state.closeActionVisible() {
-				settingsChoiceRow(page, messages.Tools.GeneralClose, messages.Tools.GeneralCloseDescription, &state.closeAction, settingsCloseChoices[:], state.settingsCloseLabel,
+				settingsChoiceRow(page, messages.Tools.GeneralClose, "", &state.closeAction, settingsCloseChoices[:], state.settingsCloseLabel,
 					func() { state.save() }, nil)
 			}
 			settingsChoiceRow(page, messages.Tools.GeneralKeepWindows, messages.Tools.GeneralKeepWindowsDescription, &state.keepWindows, settingsKeepWindowsChoices[:], state.settingsKeepWindowsLabel,
 				func() { state.save() }, nil)
 			if state.options.NewWindow != nil {
-				settingsChoiceRow(page, messages.Tools.GeneralRelaunch, messages.Tools.GeneralRelaunchDescription, &state.relaunchAction, settingsRelaunchChoices[:], state.settingsRelaunchLabel,
+				settingsChoiceRow(page, messages.Tools.GeneralRelaunch, "", &state.relaunchAction, settingsRelaunchChoices[:], state.settingsRelaunchLabel,
 					func() { state.save() }, nil)
 			}
-			state.paintToolbarSettingsRows(page)
-			state.paintSidebarSettingsRow(page)
+			// The toolbars and the sidebar are not in the terminal-only window,
+			// so their layouts wait, untouched, for the full one.
+			if !state.terminalOnly {
+				state.paintToolbarSettingsRows(page)
+				state.paintSidebarSettingsRow(page)
+			}
 		})
 		state.paintDiagnosticsSetting(page)
 	})
@@ -355,10 +420,14 @@ func (state *State) paintAppearanceSettings(page *settingsPage) {
 		page.group("", func() {
 			settingsChoiceRow(page, messages.SettingsAppearance, "", &state.appearanceMode, settingsAppearanceChoices[:], state.settingsAppearanceLabel,
 				func() { state.chooseAppearanceMode(state.appearanceMode); state.save() }, nil)
+			page.toggleRow(messages.SettingsAppearanceFollowTerminal, "", state.appearanceFollowTerminal, hitSettingsAppearanceFollowTerminal)
+			if state.terminalTransparent() {
+				state.paintTerminalTransparencySetting(page)
+			}
 			settingsChoiceRow(page, messages.SettingsCorners, "", &state.cornerStyle, settingsCornerChoices[:], state.settingsCornerLabel,
 				func() { state.applyMetrics(); state.save() }, nil)
 			state.paintIconColorSetting(page)
-			page.actionRow(messages.SettingsTextSize, messages.SettingsTextSizeDescription, false,
+			page.actionRow(messages.SettingsTextSize, "", false,
 				components.ButtonAction{ID: hitSettingsTextSizeDown, Label: "−", Variant: components.ButtonOutline},
 				components.ButtonAction{ID: hitSettingsTextSizeReset, Label: state.interfaceTextSizeLabel(), Variant: components.ButtonGhost},
 				components.ButtonAction{ID: hitSettingsTextSizeUp, Label: "+", Variant: components.ButtonOutline})
@@ -366,9 +435,13 @@ func (state *State) paintAppearanceSettings(page *settingsPage) {
 				page.valueActionRow(messages.SettingsInterfaceFont, state.interfaceFontDescription(), state.interfaceFontInEffect(), !state.uiFont.supported,
 					components.ButtonAction{ID: hitInterfaceFontChoose, Label: state.messages.Tools.FontChoose, Variant: components.ButtonOutline})
 			}
-			settingsChoiceRow(page, messages.SettingsToolbarPosition, messages.SettingsToolbarPositionDescription, &state.terminalToolbarPosition, settingsToolbarPositionChoices[:], state.settingsToolbarPositionLabel,
-				func() { state.applyTerminalToolbarPosition(); state.save() }, nil)
-			settingsChoiceRow(page, messages.SettingsTabOrientation, messages.SettingsTabOrientationDescription, &state.tabOrientation, settingsTabOrientationChoices[:], state.settingsTabOrientationLabel,
+			settingsSelectRow(page, messages.SettingsToastPosition, "", &state.toastPlacement, settingsToastPlacementChoices[:], state.settingsToastPlacementLabel,
+				nil, func() { state.save() })
+			if !state.terminalOnly {
+				settingsChoiceRow(page, messages.SettingsToolbarPosition, messages.SettingsToolbarPositionDescription, &state.terminalToolbarPosition, settingsToolbarPositionChoices[:], state.settingsToolbarPositionLabel,
+					func() { state.applyTerminalToolbarPosition(); state.save() }, nil)
+			}
+			settingsChoiceRow(page, messages.SettingsTabOrientation, "", &state.tabOrientation, settingsTabOrientationChoices[:], state.settingsTabOrientationLabel,
 				func() { state.applyTabOrientation(); state.save() }, nil)
 			if state.tabOrientation == tabsVertical {
 				page.toggleRow(messages.SettingsTabsAutoHide, messages.SettingsTabsAutoHideDescription, state.verticalTabs.autoHide, hitSettingsVerticalTabsAutoHide)
@@ -378,17 +451,39 @@ func (state *State) paintAppearanceSettings(page *settingsPage) {
 	})
 }
 
+func (state *State) paintTerminalTransparencySetting(page *settingsPage) {
+	c, slider := page.c, &state.terminalTransparency
+	label := state.messages.SettingsTransparency
+	// No label association: a slider is dragged, so the row's blank space must not press it.
+	page.lineFor(gfx.ID{}, label, state.messages.SettingsTransparencyDescription, 182, func() {
+		ui.Row(c).Grow(1).Gap(8).Items(ui.Center).Children(func() {
+			wasDragging := slider.Dragging()
+			control := ui.Slider(c, slider).Range(0, 100).Step(1).Label(label).Hit(hitTerminalTransparency, label).Grow(1).Shrink(1)
+			// The page routes slider keys by the state ID; match the explicit row hit.
+			slider.ID = hitTerminalTransparency
+			changed := control.Changed()
+			if !slider.Dragging() && (wasDragging || changed) {
+				state.save()
+			}
+			ui.Text(c, strconv.Itoa(int(slider.Value))+"%").FontSize(metrics.FontSizeS).Color(state.pal.muted).Width(36).Shrink(0).TextEnd()
+		})
+	})
+}
+
 func (state *State) paintTerminalSettings(page *settingsPage) {
 	messages := state.messages
 	page.groups(func() {
 		page.group(messages.Completion.Group, func() {
 			status, _ := state.completionCatalogStatus()
-			page.actionRow(messages.Completion.CatalogRow, status, false,
-				components.ButtonAction{ID: hitCompletionUpdate, Label: messages.Completion.Check, Variant: components.ButtonOutline})
+			actions := []components.ButtonAction{{ID: hitCompletionUpdate, Label: messages.Completion.Check, Variant: components.ButtonOutline}}
+			if state.completion.proxyFailed && !state.completion.updating {
+				actions = append(actions, components.ButtonAction{ID: hitCompletionUpdateDirectRetry, Label: messages.Completion.CheckDirect, Variant: components.ButtonOutline})
+			}
+			page.actionRow(messages.Completion.CatalogRow, status, false, actions...)
 			completion := state.completionMode()
 			settingsChoiceRow(page, messages.History.SuggestRow, messages.History.SuggestDescription, &completion, settingsCompletionChoices[:], state.settingsCompletionLabel,
 				func() { state.setCompletionMode(completion); state.save() }, nil)
-			page.toggleRow(messages.Completion.AcceptHintRow, messages.Completion.AcceptHintDescription, !state.history.acceptHintOff, hitSettingsCompletionHint)
+			page.toggleRow(messages.Completion.AcceptHintRow, "", !state.history.acceptHintOff, hitSettingsCompletionHint)
 			page.toggleRow(messages.History.SettingsRow, messages.History.SettingsDescription, state.history.on, hitSettingsHistoryToggle)
 			page.actionRow(messages.History.ClearRow, messages.History.ClearDescription, false,
 				components.ButtonAction{ID: hitSettingsHistoryClear, Label: messages.History.Clear, Variant: components.ButtonOutline})
@@ -396,7 +491,7 @@ func (state *State) paintTerminalSettings(page *settingsPage) {
 		page.group("", func() {
 			settingsChoiceRow(page, messages.SettingsTerminalOption, messages.SettingsTerminalOptionDescription, &state.terminalOption, settingsOptionChoices[:], state.settingsOptionLabel,
 				func() { state.save() }, nil)
-			page.actionRow(messages.SettingsTerminalFontSize, messages.SettingsTerminalFontSizeDescription, false,
+			page.actionRow(messages.SettingsTerminalFontSize, "", false,
 				components.ButtonAction{ID: hitSettingsFontSizeDown, Label: "−", Variant: components.ButtonOutline},
 				components.ButtonAction{ID: hitSettingsFontSizeReset, Label: state.fontSizeLabel(), Variant: components.ButtonGhost},
 				components.ButtonAction{ID: hitSettingsFontSizeUp, Label: "+", Variant: components.ButtonOutline})
@@ -405,22 +500,25 @@ func (state *State) paintTerminalSettings(page *settingsPage) {
 			page.actionRow(messages.SettingsTerminalFontFamily, state.fontDescription(), false,
 				components.ButtonAction{ID: hitSettingsFontPick, Label: state.messages.Tools.FontChoose, Variant: components.ButtonOutline})
 			page.actionRow(state.messages.Tools.FontFallbackRow, state.fallbackDescription(), false, state.fallbackActions()...)
+			page.toggleRow(messages.SettingsTerminalLigatures, messages.SettingsTerminalLigaturesDescription, !state.terminalLigaturesOff, hitSettingsLigatures)
 			settingsChoiceRow(page, state.messages.Tools.PaddingRow, "", &state.terminalPad, settingsPaddingChoices[:], state.settingsPaddingLabel,
 				func() { state.applyTerminalPadding(); state.save() }, nil)
-			settingsChoiceRow(page, state.messages.Tools.GutterRow, state.messages.Tools.GutterDescription, &state.terminalGutter, settingsGutterChoices[:], state.settingsGutterLabel,
+			settingsChoiceRow(page, state.messages.Tools.GutterRow, "", &state.terminalGutter, settingsGutterChoices[:], state.settingsGutterLabel,
 				func() { state.applyTerminalGutter(); state.save() }, nil)
 			page.toggleRow(state.messages.Tools.CursorRow, state.messages.Tools.CursorDescription, !state.terminalCursorSteady, hitSettingsCursorToggle)
-			settingsChoiceRow(page, state.messages.Tools.CursorShapeRow, state.messages.Tools.CursorShapeDescription, &state.terminalCursorStyle, settingsCursorStyleChoices[:], state.settingsCursorStyleLabel,
+			settingsChoiceRow(page, state.messages.Tools.CursorShapeRow, "", &state.terminalCursorStyle, settingsCursorStyleChoices[:], state.settingsCursorStyleLabel,
 				func() { state.applyTerminalCursorStyle(); state.save() }, nil)
+			page.toggleRow(state.messages.Tools.CursorProgramRow, state.messages.Tools.CursorProgramDescription, !state.terminalCursorProgram, hitSettingsCursorProgram)
 			settingsChoiceRow(page, state.messages.Tools.CursorThicknessRow, "", &state.terminalCursorThickness, settingsCursorThicknessChoices[:], state.settingsCursorThicknessLabel,
 				func() { state.save() }, nil)
 			settingsChoiceRow(page, state.messages.Tools.IntenseRow, state.messages.Tools.IntenseDescription, &state.terminalIntense, settingsIntenseChoices[:], state.settingsIntenseLabel,
 				func() { state.rebuildTerminalLook(); state.save() }, nil)
-			settingsChoiceRow(page, messages.SettingsTerminalScrollback, messages.SettingsTerminalScrollbackDescription, &state.terminalScrollback, settingsScrollbackChoices[:], state.settingsScrollbackLabel,
-				func() { state.applyTerminalScrollback(); state.save() }, nil)
+			state.paintScrollbackSetting(page)
+			settingsChoiceRow(page, messages.SettingsTerminalScrollbarSize, "", &state.terminalScrollbarSize, settingsScrollbarSizeChoices[:], state.settingsScrollbarSizeLabel,
+				func() { state.save() }, nil)
 			settingsChoiceRow(page, messages.SettingsTerminalClipboard, messages.SettingsTerminalClipboardDescription, &state.terminalClipboard, settingsClipboardChoices[:], state.settingsClipboardLabel,
 				func() { state.save() }, nil)
-			page.toggleRow(state.messages.Tools.CopyOnSelectRow, state.messages.Tools.CopyOnSelectDescription, state.terminalCopyOnSelect, hitSettingsCopyOnSelect)
+			page.toggleRow(state.messages.Tools.CopyOnSelectRow, "", state.terminalCopyOnSelect, hitSettingsCopyOnSelect)
 			page.wordSeparatorsRow()
 			page.toggleRow(state.messages.Tools.RightClickPasteRow, state.messages.Tools.RightClickPasteDescription, state.terminalRightClickPaste, hitSettingsRightClickPaste)
 			page.toggleRow(state.messages.Tools.InputClickRow, state.messages.Tools.InputClickDescription, !state.terminalInputClickOff, hitSettingsInputClick)
@@ -436,8 +534,8 @@ func (state *State) paintTerminalSettings(page *settingsPage) {
 			page.toggleRow(state.messages.Tools.LatencyRow, state.messages.Tools.LatencyDescription, state.terminalShowLatency, hitSettingsLatencyToggle)
 			page.toggleRow(state.messages.Tools.PasteImageRow, state.messages.Tools.PasteImageDescription, !state.pasteImageOff, hitSettingsPasteImageToggle)
 			page.toggleRow(state.messages.Tools.PasteConfirmRow, state.messages.Tools.PasteConfirmDescription, !state.pasteConfirmOff, hitSettingsPasteConfirmToggle)
-			page.toggleRow(state.messages.Tools.CloseConfirmRow, state.messages.Tools.CloseConfirmDescription, !state.closeConfirmOff, hitSettingsCloseConfirmToggle)
-			page.toggleRow(state.messages.Tools.CloseWindowConfirmRow, state.messages.Tools.CloseWindowConfirmDescription, !state.closeWindowConfirmOff, hitSettingsCloseWindowConfirmToggle)
+			page.toggleRow(state.messages.Tools.CloseConfirmRow, "", !state.closeConfirmOff, hitSettingsCloseConfirmToggle)
+			page.toggleRow(state.messages.Tools.CloseWindowConfirmRow, "", !state.closeWindowConfirmOff, hitSettingsCloseWindowConfirmToggle)
 			page.toggleRow(state.messages.Tools.PasswordHintRow, state.messages.Tools.PasswordHintDescription, !state.passwordHintOff, hitSettingsPasswordHintToggle)
 			page.toggleRow(state.messages.Tools.NotifyRow, state.messages.Tools.NotifyDescription, !state.notifyOff, hitSettingsNotifyToggle)
 			state.paintLocalStartSetting(page)
@@ -457,7 +555,7 @@ func (state *State) paintConnectionSettings(page *settingsPage) {
 		page.group("", func() {
 			settingsChoiceRow(page, messages.SettingsConnectionTimeout, messages.SettingsConnectionTimeoutDescription, &state.connectionTimeout, settingsTimeoutChoices[:], state.settingsTimeoutLabel,
 				func() { state.save() }, nil)
-			settingsChoiceRow(page, messages.SettingsConnectionKeepAlive, messages.SettingsConnectionKeepAliveDescription, &state.connectionKeepAlive, settingsKeepAliveChoices[:], state.settingsKeepAliveLabel,
+			settingsChoiceRow(page, messages.SettingsConnectionKeepAlive, "", &state.connectionKeepAlive, settingsKeepAliveChoices[:], state.settingsKeepAliveLabel,
 				func() { state.save() }, nil)
 			settingsChoiceRow(page, messages.SettingsConnectionReconnect, messages.SettingsConnectionReconnectDescription, &state.connectionReconnect, settingsReconnectChoices[:], state.settingsReconnectLabel,
 				func() { state.applyReconnectPolicy(); state.save() }, nil)
@@ -587,28 +685,70 @@ func (page *settingsPage) lineWrapFor(labelFor gfx.ID, label, description string
 // count ends a longer text with an ellipsis in a row of the card's normal
 // height, and zero takes as many lines as the words need, growing the row.
 func (page *settingsPage) lineForLines(labelFor gfx.ID, label, description string, controlWidth float32, descLines int, inside func()) ui.Box {
+	return page.lineSlot(labelFor, label, description, controlWidth, descLines, false, inside)
+}
+
+// lineSlot is lineForLines whose control may be more than one line tall when
+// wrapping is set (page.flowButtons): the slot is as tall as the lines the
+// control takes, and the row grows with it. The slot keeps its width, which is
+// what a wrapping control measures itself against.
+func (page *settingsPage) lineSlot(labelFor gfx.ID, label, description string, controlWidth float32, descLines int, wrapping bool, inside func()) ui.Box {
 	c, pal := page.c, page.state.pal
-	controlWidth = min(controlWidth, max(page.width-60, 0))
+	const padX, gap = float32(18), float32(24)
+	inner := max(page.width-2*padX, 0)
+	// A control that leaves the name less than settingsWordsMin goes under the
+	// name instead of squeezing it out of the card. Without a width of its own the
+	// control is estimated at the share it may take.
+	estimate := controlWidth
+	if estimate <= 0 {
+		estimate = page.width * 0.6
+	}
+	stacked := inner-gap-estimate < settingsWordsMin
 	var control ui.Box
 	var row ui.Box
-	if descLines == 0 {
+	words := func() {
+		ui.Text(c, label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(pal.text).LineHeight(21)
+		ui.Paragraph(c, description, descLines).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(15).MarginSides(1, 0, 0, 0)
+	}
+	slot := func(limit float32) {
+		control = ui.Row(c).Shrink(0).Justify(ui.End).Items(ui.Center)
+		if wrapping {
+			control.MinHeight(34)
+		} else {
+			control.Height(34)
+		}
+		if controlWidth > 0 {
+			control.Width(min(controlWidth, limit))
+		} else {
+			control.MaxWidth(limit) // the buttons' own width, as far as the words allow
+		}
+	}
+	if stacked {
+		page.separator()
+		row = ui.Column(c).MinHeight(page.rowHeight).PadSides(8, padX, 8, padX).Gap(6)
+		page.matchAnchor(label, row, 0)
+		row.Children(func() {
+			text := ui.Column(c).FillWidth().Children(words)
+			page.labels(labelFor, text, label, false)
+			slot(inner)
+			control.FillWidth()
+			if inside != nil {
+				control.Children(inside)
+			}
+		})
+		return control
+	}
+	controlWidth = min(controlWidth, max(page.width-60, 0))
+	if descLines == 0 || wrapping {
 		row = page.growRow()
 	} else {
 		row = page.rowOf(page.rowHeight)
 	}
 	page.matchAnchor(label, row, 0)
-	row.PadX(18).Gap(24).Children(func() {
-		words := ui.Column(c).Grow(1).Children(func() {
-			ui.Text(c, label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(pal.text).LineHeight(21)
-			ui.Paragraph(c, description, descLines).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(15).MarginSides(1, 0, 0, 0)
-		})
-		page.labels(labelFor, words, label, false)
-		control = ui.Row(c).Height(34).Shrink(0).Justify(ui.End).Items(ui.Center)
-		if controlWidth > 0 {
-			control.Width(controlWidth)
-		} else {
-			control.MaxWidth(page.width * 0.6) // the buttons' own width, as far as the words allow
-		}
+	row.PadX(padX).Gap(gap).Children(func() {
+		text := ui.Column(c).Grow(1).Children(words)
+		page.labels(labelFor, text, label, false)
+		slot(page.width * 0.6)
 		if inside != nil {
 			control.Children(inside)
 		}
@@ -704,6 +844,15 @@ func (page *settingsPage) actionRowWrap(label, description string, disabled bool
 	page.buttons(page.lineWrap(label, description, page.actionWidth()), disabled, actions...)
 }
 
+// actionRowFlow is actionRow whose buttons fold onto a line under the first
+// when the card is too narrow for all of them, the row growing to hold them:
+// for a row of more choices than a narrow window puts side by side. Each line
+// keeps to the right edge, so the last button still sits at the corner.
+func (page *settingsPage) actionRowFlow(label, description string, disabled bool, actions ...components.ButtonAction) {
+	slot := page.lineSlot(gfx.ID{}, label, description, page.actionWidth(), settingsDescLines, true, nil)
+	page.flowButtons(slot, disabled, actions...)
+}
+
 // actionWidth is the room the buttons of an action row take: their own, unless the
 // page sets one (a search result's row leaves room for its explanation).
 func (page *settingsPage) actionWidth() float32 { return page.controlWidth }
@@ -751,13 +900,32 @@ func (page *settingsPage) buttons(slot ui.Box, disabled bool, actions ...compone
 	c := page.c
 	slot.Children(func() {
 		ui.Row(c).Gap(page.state.Theme().Metrics.GapItem).Items(ui.Center).Children(func() {
-			for _, action := range actions {
-				button := ui.Button(c, action.Label).Small().Hit(action.ID, action.Label)
-				button = button.Variant(action.Variant)
-				button.Disabled(disabled || action.Disabled)
-			}
+			page.smallButtons(disabled, actions)
 		})
 	})
+}
+
+// flowButtons is buttons whose buttons fold onto a line under the first in a
+// slot too narrow for all of them; the slot must be as tall as they are then
+// (page.lineSlot with wrapping), which is what tells the row to grow.
+func (page *settingsPage) flowButtons(slot ui.Box, disabled bool, actions ...components.ButtonAction) {
+	c := page.c
+	slot.Children(func() {
+		gap := page.state.Theme().Metrics.GapItem
+		ui.Flow(c).Gap(gap).LineGap(gap).FillWidth().Items(ui.Center).Justify(ui.End).Children(func() {
+			page.smallButtons(disabled, actions)
+		})
+	})
+}
+
+// smallButtons declares the page's small buttons one after another.
+func (page *settingsPage) smallButtons(disabled bool, actions []components.ButtonAction) {
+	c := page.c
+	for _, action := range actions {
+		button := ui.Button(c, action.Label).Small().Hit(action.ID, action.Label)
+		button = button.Variant(action.Variant)
+		button.Disabled(disabled || action.Disabled)
+	}
 }
 
 // switchSlot declares a switch with the application's identity and returns it.

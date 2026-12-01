@@ -81,7 +81,7 @@ func (state *State) declareCommandPalette(c ui.C) {
 	})
 	dialog.Body(palette.body)
 	if dialog.Dismissed() {
-		state.closeCommandPalette()
+		state.dismissCommandPalette()
 	}
 }
 
@@ -138,12 +138,12 @@ func (state *State) declareCommandPaletteBody(c ui.C) {
 		}
 		if palette.connect && palette.sort == connectSortShortcuts {
 			ui.Row(c).Height(36).FillWidth().Shrink(0).Gap(8).Children(func() {
-				ui.TextFieldID(c, hitCommandPaletteSearch, &palette.searchField, palette.searchLabel, palette.searchPlace).Height(36).Grow(1).NavigationKeys()
+				ui.TextField(c, &palette.searchField, palette.searchLabel, palette.searchPlace, ui.WithID(hitCommandPaletteSearch)).Height(36).Grow(1).NavigationKeys()
 				label := state.messages.LocalShortcuts.Add
 				ui.Button(c, label).Outline().Icon(lucideIcons[iconPlus]).Hit(hitConnectShortcutNew, label).Height(36).Shrink(0)
 			})
 		} else {
-			ui.TextFieldID(c, hitCommandPaletteSearch, &palette.searchField, palette.searchLabel, palette.searchPlace).
+			ui.TextField(c, &palette.searchField, palette.searchLabel, palette.searchPlace, ui.WithID(hitCommandPaletteSearch)).
 				Height(36).FillWidth().Shrink(0).NavigationKeys()
 		}
 		if count == 0 {
@@ -341,7 +341,33 @@ func (state *State) declareCommandPaletteRow(c ui.C, entry commandPaletteEntry, 
 				})
 			})
 		}
-		// The pencil opens the settings for this row.
+		// A shell can be started with administrator rights from its own row: the
+		// shield shows on the row the pointer or the selection is on, and keeps
+		// its room otherwise so the row does not shift.
+		if shield := connectPickElevated(entry.target); !shield.IsZero() && state.canStartElevated() {
+			canvas := c.Canvas()
+			slot := ui.Stack(c).Size(24, 24).Shrink(0)
+			if selected || canvas != nil && (canvas.Hovered() == id || canvas.Hovered() == shield) {
+				var wash gfx.Color
+				if canvas != nil && canvas.Hovered() == shield {
+					wash = state.pal.line
+					if selected {
+						wash = withAlpha(state.pal.onAccent, 0.2)
+					}
+				}
+				ink := state.pal.muted
+				if selected {
+					ink = state.pal.onAccent
+				}
+				slot.HitWith(shield, state.messages.LocalShellElevated, gfx.HitOptions{Role: gfx.RoleButton, SkipTab: true, SkipFocus: true, Hint: state.messages.LocalShellElevated}).Children(func() {
+					ui.Row(c).Fill().Radius(radius.item).Background(wash)
+					ui.Row(c).Fill().Items(ui.Center).Justify(ui.Center).Children(func() {
+						ui.Icon(c, lucideIcons[iconShield]).Size(14, 14).Color(ink).Shrink(0)
+					})
+				})
+			}
+		}
+		// The pencil opens the settings for this row (saved host or local shortcut).
 		if edit := connectPickEdit(entry.target); !edit.IsZero() {
 			label := state.messages.EditHost
 			if edit.Scope() == hitConnectShortcutEdit {

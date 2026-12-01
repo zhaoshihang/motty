@@ -50,12 +50,14 @@ type formField struct {
 	browseDirectory string
 	// pageField and pageBound are the page field declared over the editor; row is its
 	// labelled row and shown reveals a secret one. A multiline field is a page text
-	// area, area, bound to the same editor.
+	// area, area, bound to the same editor; reveal is, for a secret one, the words
+	// of the button that shows and hides its text.
 	pageField ui.Field
 	pageBound bool
 	row       ui.FormFieldState
 	shown     bool
 	area      dialogArea
+	reveal    secretWords
 }
 
 // formDialog is the open form. run is called when the user submits: it returns
@@ -83,6 +85,7 @@ type formDialog struct {
 	fields                       [maxFormFields]formField
 	count                        int
 	dialogError                  string
+	dialogErrorSelection         ui.TextSelectionState // what the user selected of dialogError, to copy it
 	run                          func(*State, *formDialog) string
 	// cancel, if set, runs instead of closing when the user cancels; a form that
 	// stands between two screens uses it to go back.
@@ -340,17 +343,7 @@ func (state *State) declareFormDialogBody(c ui.C) {
 	form := &state.form
 	column := ui.Column(c).Fill().PadSides(4, 4, 0, 4)
 	column.Children(func() {
-		for index := 0; index < form.count; index++ {
-			field := &form.fields[index]
-			if field.multiline {
-				height := form.slotHeight(c.Theme(), index) - 4
-				ui.Column(c).Height(height).Shrink(0).MarginSides(0, 0, 4, 0).Children(func() {
-					field.area.declare(c, hitFormFieldList.At(index), &field.editor, field.label, field.placeholder, height)
-				})
-			} else {
-				state.declareFormField(c, index)
-			}
-		}
+		state.declareFormFields(c)
 		if form.checkLabel != "" {
 			ui.Column(c).Height(72).Gap(2).PadSides(8, 0, 4, 0).Children(func() {
 				ui.Row(c).Height(24).Items(ui.Center).Children(func() {
@@ -364,6 +357,24 @@ func (state *State) declareFormDialogBody(c ui.C) {
 			ui.Paragraph(c, form.testNote, 0).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(state.pal.success).LineHeight(formProblemLine)
 		}
 	})
+}
+
+// declareFormFields declares the form's fields, each in the slot slotHeight
+// reserves for it. Every surface that shows a form declares them here, so a field
+// is the same labelled row wherever the form opens.
+func (state *State) declareFormFields(c ui.C) {
+	form := &state.form
+	for index := 0; index < form.count; index++ {
+		field := &form.fields[index]
+		if field.multiline {
+			height := form.slotHeight(c.Theme(), index) - 4
+			ui.Column(c).Height(height).Shrink(0).MarginSides(0, 0, 4, 0).Children(func() {
+				field.area.declare(c, state, hitFormFieldList.At(index), &field.editor, field.label, field.placeholder, height, field.reveal)
+			})
+		} else {
+			state.declareFormField(c, index)
+		}
+	}
 }
 
 // declareFormField declares a single-line field i of the form: a labelled row around a page
@@ -382,7 +393,7 @@ func (state *State) declareFormField(c ui.C, i int) {
 	}
 	field.pageField.Secure = field.secure && !field.shown
 	ui.FormField(c, &field.row, field.label).FillWidth().Height(dialogRowHeight(c.Theme())).Children(func() {
-		box := ui.TextFieldID(c, hitFormFieldList.At(i), &field.pageField, field.label, field.placeholder)
+		box := ui.TextField(c, &field.pageField, field.label, field.placeholder, ui.WithID(hitFormFieldList.At(i)))
 		if field.browseDirectory != "" && state.options.OpenDirectory != nil {
 			box.Action(lucideIcons[iconFolderOpen], field.browseDirectory)
 			if box.ActionClicked() {

@@ -95,6 +95,11 @@ func main() {
 			return nil, fmt.Errorf("denied")
 		},
 	}
+	// E2ESSHD_KEX restricts key exchange to a comma-separated list, so a test
+	// can stand in for a server that only offers one, old or unusual KEX.
+	if kex := os.Getenv("E2ESSHD_KEX"); kex != "" {
+		config.KeyExchanges = strings.Split(kex, ",")
+	}
 	keyOnly := certs.userCert != nil || len(certs.extraKeys) > 0
 	if keyOnly {
 		// The certificate and extra-key fixtures must be proven by the key
@@ -379,6 +384,12 @@ func serve(sshConn ssh.Conn, sftpRoot string, login *loginMessage, channel ssh.C
 				channel.Close()
 				return
 			}
+			if os.Getenv("E2E_DEVICE_CLI") == "1" {
+				// A network device: the shell request starts its command line,
+				// which is not a shell.
+				go serveDeviceCLI(channel)
+				continue
+			}
 			once.Do(func() {
 				command := exec.Command("/bin/bash", "--noprofile", "--norc", "-i")
 				command.Env = append([]string{"TERM=" + term, "HOME=" + os.Getenv("HOME"), "PATH=" + os.Getenv("PATH"),
@@ -537,6 +548,12 @@ func serve(sshConn ssh.Conn, sftpRoot string, login *loginMessage, channel ssh.C
 			request.Reply(true, nil)
 			login.discard("subsystem")
 			log.Printf("sftp subsystem opened")
+			if legacyNamesEnabled() {
+				serveLegacyNames(channel)
+				sftpSessionDone()
+				log.Printf("sftp subsystem closed")
+				return
+			}
 			server, err := sftp.NewServer(channel, sftp.WithServerWorkingDirectory(sftpRoot))
 			if err != nil {
 				sftpSessionDone()

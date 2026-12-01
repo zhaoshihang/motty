@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -426,7 +427,7 @@ func TestChoosingCheckForUpdatesAsksInAVisibleWindowAndOffersTheRelease(t *testi
 	fixture := newTrayFixture(t)
 	fixture.firstView.hidden, fixture.secondView.hidden = true, true
 	release := update.Release{Version: "99.0.0", URL: "https://example.com/release"}
-	fixture.first.options.CheckUpdate = func() (update.Release, error) { return release, nil }
+	fixture.first.options.CheckUpdate = func(*http.Client) (update.Release, error) { return release, nil }
 	item := findItem(fixture.tray.Menu(), "Check for Updates…")
 	if item == nil || item.OnSelect == nil || item.Disabled {
 		t.Fatalf("item = %+v", item)
@@ -477,6 +478,19 @@ func TestShowWindowBringsBackAHiddenWindowOnlyWhenNoneIsVisible(t *testing.T) {
 	findItem(fixture.tray.Menu(), "Show "+buildinfo.ProductName).OnSelect()
 	if fixture.firstView.shows != 1 || fixture.secondView.shows != 1 || !fixture.firstView.hidden {
 		t.Fatalf("with a visible window: first %d, second %d, first hidden %t", fixture.firstView.shows, fixture.secondView.shows, fixture.firstView.hidden)
+	}
+}
+
+func TestShowHiddenBringsBackEveryHiddenWindowAndLeavesTheRest(t *testing.T) {
+	fixture := newTrayFixture(t)
+	fixture.firstView.hidden = true
+	fixture.tray.ShowHidden()
+	if fixture.firstView.shows != 1 || fixture.secondView.shows != 0 {
+		t.Fatalf("shows: first %d, second %d", fixture.firstView.shows, fixture.secondView.shows)
+	}
+	fixture.tray.ShowHidden()
+	if fixture.firstView.shows != 1 || fixture.secondView.shows != 0 {
+		t.Fatalf("a visible window was shown again: first %d, second %d", fixture.firstView.shows, fixture.secondView.shows)
 	}
 }
 

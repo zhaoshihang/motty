@@ -42,7 +42,7 @@ func (w *remoteToolsWindow) windowPage() *ui.Page {
 		w.refreshDraw = w.ui.drawRemoteRefreshControl
 		w.autoDraw = w.ui.drawRemoteAutoControl
 		w.page = ui.NewPage(ui.PageConfig{
-			Tree: &tree, Root: w.pageRoot(), Theme: &w.ui.theme, View: w.declareWindow,
+			Tree: &tree, Root: w.pageRoot(), Theme: &w.ui.theme, EditMenu: &w.owner.editMenu, View: w.declareWindow,
 		})
 	}
 	return w.page
@@ -126,7 +126,7 @@ func (w *remoteToolsWindow) declareRefreshControls(c ui.C) {
 
 func (w *remoteToolsWindow) declareSudo(c ui.C) {
 	session := &w.session
-	if session.host.System == sshconn.SystemWindows {
+	if commandSystem(session) == sshconn.SystemWindows || session.isLocal() {
 		return
 	}
 	label := w.ui.messages.SudoCommandsEnable
@@ -147,7 +147,7 @@ func (w *remoteToolsWindow) declareSearch(c ui.C) {
 	}
 	query := search.queryEditor().String()
 	ui.Column(c).Height(remoteSearchHeight).Shrink(0).MarginSides(8, 0, 0, 0).Children(func() {
-		field := ui.TextFieldID(c, hitRemoteSearch, &search.field, m.RemoteSearch, m.RemoteSearchPlaceholder).
+		field := ui.TextField(c, &search.field, m.RemoteSearch, m.RemoteSearchPlaceholder, ui.WithID(hitRemoteSearch)).
 			Height(32).FillWidth().Shrink(0).Icon(lucideIcons[iconSearch]).NavigationKeys()
 		if query != "" {
 			field = field.Action(lucideIcons[iconClose], m.RemoteSearchClear)
@@ -183,7 +183,7 @@ func (w *remoteToolsWindow) declareStatus(c ui.C, tab remoteTab) {
 	if view.loading && len(view.rows) == 0 && !missingDocker {
 		status = ""
 	}
-	if missingDocker && !view.loading {
+	if missingDocker && !view.loading || w.ui.remoteStatusInPlaceholder(tab) {
 		status = ""
 	}
 	color := pal.muted
@@ -334,30 +334,22 @@ func (w *remoteToolsWindow) declareFormDialog(c ui.C) {
 	}
 	form := &w.ui.form
 	bodyHeight := form.bodyHeight(c.Theme()) + w.ui.formProblemHeight(c.Canvas(), form.formProblem())
+	initial := hitFormSubmit
+	if form.count > 0 {
+		initial = hitFormFieldList.At(0)
+	}
 	dialog := ui.Dialog(c, ui.DialogSpec{
 		Title: form.title, Description: form.description, Width: formWidth,
-		Layer: dialogLayer, Scope: dialogScope, CloseID: hitFormClose,
+		Layer: dialogLayer, Scope: dialogScope, CloseID: hitFormClose, InitialFocusID: initial,
 	})
 	dialog.Body(func() {
 		ui.Column(c).Height(bodyHeight).PadSides(4, 4, 0, 4).Children(func() {
-			for index := 0; index < form.count; index++ {
-				field := &form.fields[index]
-				if !field.pageBound {
-					field.pageField.Bind(&field.editor)
-					field.pageBound = true
-				}
-				box := ui.TextFieldID(c, hitFormFieldList.At(index), &field.pageField, field.label, field.placeholder).
-					Height(62).FillWidth().MarginBottom(4)
-				if field.secure {
-					box.Secure()
-				}
-				if index == 0 {
-					box.AutoFocus()
-				}
-			}
+			w.ui.declareFormFields(c)
 			if form.dialogError != "" {
-				ui.Paragraph(c, form.dialogError, 0).FontSize(w.ui.Theme().Metrics.FontSizeS).Weight(gfx.WeightMedium).
-					Color(w.ui.pal.danger).LineHeight(formProblemLine).MarginSides(formProblemGap, 0, 0, 0)
+				ui.TextSelectionArea(c, &form.dialogErrorSelection).Children(func() {
+					ui.Paragraph(c, form.dialogError, 0).FontSize(w.ui.Theme().Metrics.FontSizeS).Weight(gfx.WeightMedium).
+						Color(w.ui.pal.danger).LineHeight(formProblemLine).MarginSides(formProblemGap, 0, 0, 0)
+				})
 			} else if form.testNote != "" {
 				ui.Paragraph(c, form.testNote, 0).FontSize(w.ui.Theme().Metrics.FontSizeS).Weight(gfx.WeightMedium).
 					Color(w.ui.pal.success).LineHeight(formProblemLine).MarginSides(formProblemGap, 0, 0, 0)
@@ -420,7 +412,7 @@ func (w *remoteToolsWindow) declareSudoDialog(c ui.C) {
 	dialog.Body(func() {
 		ui.Column(c).Height(sudoDialogBody(c.Theme())).PadSides(2, 4, 0, 4).Children(func() {
 			ui.FormField(c, &dialogState.row, m.SFTPSudoPassword).FillWidth().Height(dialogRowHeight(c.Theme())).Children(func() {
-				ui.TextFieldID(c, hitSudoSFTPPassword, &dialogState.field, m.SFTPSudoPassword, "").
+				ui.TextField(c, &dialogState.field, m.SFTPSudoPassword, "", ui.WithID(hitSudoSFTPPassword)).
 					FillWidth().Secure().AutoFocus()
 			})
 		})

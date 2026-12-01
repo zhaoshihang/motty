@@ -11,12 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/gfx"
 	"motty/internal/linkwatch"
 	"motty/internal/sftpclient"
 	"motty/internal/sshconn"
 	"motty/internal/termsize"
+
+	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/gfx"
 )
 
 // fakeConn stands in for a network connection: tests set its status the way
@@ -410,6 +411,10 @@ func newWorld(t testing.TB) (*world, Options) {
 		WatchSystemAppearance: func(func()) func() { return func() {} },
 		WatchNetworkChanges:   func(func(linkwatch.Change)) func() { return func() {} },
 		SetNativeAppearance:   func(app.Appearance) {},
+		SetSensitiveClipboardText: func(string) (func() (bool, error), error) {
+			return func() (bool, error) { return false, nil }, nil
+		},
+		SensitiveClipboard: func() bool { return true },
 		Dial: func(config sshconn.Config) Connection {
 			fake := &fakeConn{}
 			if known.onDial != nil {
@@ -566,6 +571,45 @@ func TestAProbeRefusalKeepsTheHostToItsInteractiveSession(t *testing.T) {
 	}
 	if !world.configs[1].InteractiveOnly {
 		t.Fatal("the retry was not dialed as an interactive session")
+	}
+}
+
+// A server that ran one of the client's probes permits them, so a connection
+// that a poor link ended in the middle of a later probe must not leave the host
+// confined to its interactive session: that would keep it from RTT, the system
+// badge and shell integration for good.
+func TestAHostThatAnsweredAProbeIsNotConfinedByALaterDroppedProbe(t *testing.T) {
+	world, options := newWorld(t)
+	now := 10 * time.Second
+	options.Now = func() time.Duration { return now }
+	state := newTestState(t, options)
+	state.connectionReconnect = reconnectThree
+	connection := connect(t, state, world)
+	connection.set(func(status *sshconn.Status) {
+		status.Phase = sshconn.PhaseConnected
+		status.ProbesAnswered = true
+	})
+	state.Wake()
+	if !state.hosts[0].ProbesAnswered || !state.sessions[0].host.ProbesAnswered {
+		t.Fatal("the host did not record that its server ran a probe")
+	}
+	connection.set(func(status *sshconn.Status) {
+		status.Phase = sshconn.PhaseClosed
+		status.Err = fmt.Errorf("%w: read: connection reset by peer", sshconn.ErrDisconnected)
+		status.ProbeRefused = true
+	})
+	state.Wake()
+	if state.hosts[0].InteractiveOnly || state.sessions[0].host.InteractiveOnly {
+		t.Fatal("a host whose server ran a probe was confined to its interactive session")
+	}
+	if screen := state.sessions[0].term.screen.Text(); strings.Contains(screen, state.messages.ConnProbeRefused) {
+		t.Fatalf("the user was told the host was confined when it was not: %q", screen)
+	}
+
+	again := New(state.options)
+	defer again.Close()
+	if len(again.hosts) == 0 || !again.hosts[0].ProbesAnswered {
+		t.Fatal("what the server did did not survive a restart")
 	}
 }
 
@@ -732,7 +776,7 @@ func TestEnterOutsideThePasswordFieldDoesNotSubmit(t *testing.T) {
 }
 
 func TestDismissingThePasswordDialogCancelsTheConnection(t *testing.T) {
-	for _, hit := range []gfx.ID{hitPasswordCancel, hitPasswordClose, hitPasswordDismiss} {
+	for _, hit := range []gfx.ID{hitPasswordCancel, hitPasswordClose} {
 		world, options := newWorld(t)
 		state := newTestState(t, options)
 		fake := connect(t, state, world)
@@ -1330,5 +1374,54 @@ func TestARepeatedSecondFactorRoundDoesNotBlameThePassword(t *testing.T) {
 	}
 	if session.filledSecret == "" {
 		t.Fatal("a second-factor round forgot the saved password")
+	}
+}
+
+// The user checks a host key's fingerprint against one they were given, often by
+// pasting it: a drag across the dialog's fingerprint selects it as the server sent
+// it, and the dialog's buttons still answer the prompt.
+func TestHostKeyDialogFingerprintCanBeSelected(t *testing.T) {
+	world, options := newWorld(t)
+	state := newTestState(t, options)
+	fake := connect(t, state, world)
+	fake.set(func(s *sshconn.Status) { s.Phase = sshconn.PhaseHostKeyPrompt; s.HostKey = testHostKey })
+	state.Wake()
+	canvas := &gfx.Canvas{}
+	driver, err := app.NewDriver(state.WindowConfig(app.Config{
+		Title: "host key", Width: 1400, Height: 900, Tree: Tree(),
+		Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key,
+	}), canvas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(driver.Close)
+	var line gfx.Text
+	for _, text := range driver.Snapshot().Texts {
+		if text.Value == testHostKey.Fingerprint {
+			line = text
+		}
+	}
+	if line.Value == "" {
+		t.Fatal("the dialog does not show the fingerprint")
+	}
+	y := line.Bounds.Y + line.Bounds.Height/2
+	start, end := line.Bounds.X+1, line.Bounds.X+canvas.TextWidthStyle(line.Value, line.Style)+8
+	for _, step := range []func() error{
+		func() error { return driver.Press(start, y, gfx.PointerButtonPrimary) },
+		func() error { return driver.Move((start+end)/2, y) },
+		func() error { return driver.Move(end, y) },
+		func() error { return driver.Release(end, y, gfx.PointerButtonPrimary) },
+		driver.Paint,
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := state.hostKeySelection.Text(); got != testHostKey.Fingerprint {
+		t.Fatalf("the drag selected %q, want the fingerprint %q", got, testHostKey.Fingerprint)
+	}
+	state.Click(hitHostKeyTrust)
+	if len(fake.trusted) != 1 {
+		t.Fatalf("trust after selecting sent %v", fake.trusted)
 	}
 }

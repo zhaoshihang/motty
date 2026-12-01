@@ -8,14 +8,15 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"motty/internal/sshconn"
+	"motty/internal/workbench/icons"
+	layoutcore "motty/internal/workspace"
+
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/keymap"
 	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/ui"
-	"motty/internal/sshconn"
-	"motty/internal/workbench/icons"
-	layoutcore "motty/internal/workspace"
 )
 
 var (
@@ -71,7 +72,7 @@ func (state *State) serverLogsRailTool(session *Session, active bool) (barTool, 
 }
 
 func (session *Session) remoteLogHost() bool {
-	return session.HostID != 0 && session.host.isSSH() && !session.host.mosh() && !session.host.InteractiveOnly && session.host.System != sshconn.SystemWindows
+	return session.HostID != 0 && session.host.isSSH() && !session.host.mosh() && !session.host.interactiveOnly() && session.host.System != sshconn.SystemWindows
 }
 
 func (state *State) clickRemoteLogs(id gfx.ID) bool {
@@ -443,7 +444,7 @@ func (state *State) declareRemoteLogStatus(c ui.C, session *Session, view *remot
 func (view *remoteLogView) editPath(mode remoteLogForm, path remoteLogPath) {
 	view.formMode, view.formOriginal, view.formError = mode, path, ""
 	view.name.SetText(path.Name)
-	view.path.SetText(path.Path)
+	view.path = *text.NewEditor(path.Path)
 }
 
 func (state *State) declareRemoteLogForm(c ui.C, session *Session, view *remoteLogView) {
@@ -469,12 +470,22 @@ func (state *State) declareRemoteLogForm(c ui.C, session *Session, view *remoteL
 				ui.Text(c, fmt.Sprintf(m.RemovePrompt, view.formOriginal.Path)).FillWidth().Ellipsis()
 			} else {
 				ui.Text(c, m.Name)
-				ui.TextFieldID(c, hitRemoteLogName, &view.name, m.Name, "").Height(32)
+				ui.TextField(c, &view.name, m.Name, "", ui.WithID(hitRemoteLogName)).Height(32)
 				ui.Text(c, m.Path)
-				ui.TextFieldID(c, hitRemoteLogPath, &view.path, m.Path, "/var/log/app.log").Height(32)
+				ui.Slot(c).FillWidth().Height(32).Draw(func(d *ui.DrawContext) {
+					value := view.path.String()
+					focused := d.Canvas.Focused() == hitRemoteLogPath
+					// Let the native editor scroll with the caret instead of clipping a long path at its start.
+					components.PaintInput(d.Canvas, *d.Theme, d.Rect, components.InputSnapshot{
+						ID: hitRemoteLogPath, Label: m.Path, Value: value, Placeholder: "/var/log/app.log",
+						Focused: focused, PlatformEditing: focused && value != "",
+					})
+				})
 			}
 			if view.formError != "" {
-				ui.Text(c, view.formError).Color(state.pal.danger).FillWidth()
+				ui.TextSelectionArea(c, &view.formErrorSelection).FillWidth().Children(func() {
+					ui.Text(c, view.formError).Color(state.pal.danger).FillWidth()
+				})
 			}
 		})
 	})
@@ -484,7 +495,7 @@ func (state *State) declareRemoteLogForm(c ui.C, session *Session, view *remoteL
 		}
 		if ui.Button(c, title).Clicked() {
 			c.After(func() {
-				path := remoteLogPath{Name: strings.TrimSpace(view.name.Text()), Path: view.path.Text()}
+				path := remoteLogPath{Name: strings.TrimSpace(view.name.Text()), Path: view.path.String()}
 				if err := state.saveRemoteLogPath(session, view.formOriginal, path, deleting); err != nil {
 					view.formError = err.Error()
 					return
@@ -714,7 +725,7 @@ func (view *remoteLogView) clampSelection() {
 	if view.selection.Empty() {
 		return
 	}
-	clamp := func(point components.TextPoint) components.TextPoint {
+	clamp := func(point ui.TextPoint) ui.TextPoint {
 		point.Offset = int(min(max(int64(point.Offset), view.plainStart), view.plainEnd))
 		return point
 	}
@@ -762,15 +773,15 @@ func (view *remoteLogView) selectAll() bool {
 	if len(view.snapshot.lines) == 0 || view.plainEnd <= view.plainStart {
 		return false
 	}
-	view.selection.Select(components.TextPoint{Offset: int(view.plainStart)}, components.TextPoint{Offset: int(view.plainEnd)})
+	view.selection.Select(ui.TextPoint{Offset: int(view.plainStart)}, ui.TextPoint{Offset: int(view.plainEnd)})
 	return true
 }
 
 // selectionPoint is where a window point lies in the text: the row under it,
 // clamped to the painted rows, and the byte offset nearest inside that row.
-func (view *remoteLogView) selectionPoint(point gfx.Point) (components.TextPoint, bool) {
+func (view *remoteLogView) selectionPoint(point gfx.Point) (ui.TextPoint, bool) {
 	if len(view.rows) == 0 || view.cellWidth <= 0 {
-		return components.TextPoint{}, false
+		return ui.TextPoint{}, false
 	}
 	row := int((point.Y - view.textOrigin.Y) / remoteLogRowHeight)
 	row = min(max(row, 0), len(view.rows)-1)
@@ -796,7 +807,7 @@ func (view *remoteLogView) selectionPoint(point gfx.Point) (components.TextPoint
 			at = offset
 		}
 	}
-	return components.TextPoint{Offset: int(view.lineStarts[item.line] + int64(item.start) + int64(at))}, true
+	return ui.TextPoint{Offset: int(view.lineStarts[item.line] + int64(item.start) + int64(at))}, true
 }
 
 // remoteLogPointer selects log text with the pointer. The scroll area's own

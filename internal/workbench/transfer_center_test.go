@@ -3,6 +3,7 @@ package workbench
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,6 +54,115 @@ func populateTransferPreview(state *State) {
 	state.transfers.nextID = 4
 	state.transfers.open = true
 	state.describeTransferSummary()
+}
+
+func TestTransferCenterHoverPreviewWaitsAndLingers(t *testing.T) {
+	state := transferPreviewState(t)
+	state.transfers.close()
+	state.activeSection = sectionTerminal
+	size := gfx.Size{Width: 900, Height: 600}
+	paint := func(now time.Duration, hovered gfx.ID) *gfx.Canvas {
+		t.Helper()
+		var canvas gfx.Canvas
+		canvas.SetClock(func() time.Duration { return now })
+		canvas.BeginFrame()
+		canvas.SetInteraction(hovered, gfx.ID{}, gfx.ID{}, false)
+		state.Paint(&canvas, size)
+		canvas.EndFrame()
+		return &canvas
+	}
+
+	first := paint(0, gfx.ID{})
+	trigger, found := hitByID(first, hitTransferCenter)
+	if !found {
+		t.Fatal("transfer center trigger missing")
+	}
+	start := time.Second
+	paint(start, trigger.ID)
+	if state.transfers.hoverOpen || state.transfers.hoverTarget != hitTransferCenter {
+		t.Fatal("hovering the trigger did not arm the preview delay")
+	}
+	paint(start+transferHoverOpenDelay-time.Millisecond, trigger.ID)
+	if state.transfers.hoverOpen {
+		t.Fatal("preview opened before its hover delay")
+	}
+	opened := paint(start+transferHoverOpenDelay, trigger.ID)
+	if !state.transfers.hoverOpen || state.transfers.open || state.transfers.compact {
+		t.Fatal("hover delay did not open an independent compact preview")
+	}
+	if _, ok := hitByID(opened, hitTransfersExpand); !ok {
+		t.Fatal("hover preview did not reuse the compact card")
+	}
+	card, ok := hitByID(opened, hitTransfersHoverCard)
+	if !ok {
+		t.Fatal("hover preview has no pointer surface")
+	}
+
+	onCard := start + transferHoverOpenDelay + 100*time.Millisecond
+	paint(onCard, card.ID)
+	paint(onCard+transferHoverCloseDelay, card.ID)
+	if !state.transfers.hoverOpen {
+		t.Fatal("resting on the card closed the preview")
+	}
+	left := onCard + transferHoverCloseDelay + time.Millisecond
+	paint(left, gfx.ID{})
+	// The leave is recorded at the end of its paint; the next paint starts the
+	// close delay, just as the runtime's hit test updates the hovered control.
+	closing := left + 16*time.Millisecond
+	paint(closing, gfx.ID{})
+	paint(closing+transferHoverCloseDelay-time.Millisecond, gfx.ID{})
+	if !state.transfers.hoverOpen {
+		t.Fatal("preview closed before its leave delay")
+	}
+	paint(closing+transferHoverCloseDelay, gfx.ID{})
+	if state.transfers.hoverOpen || !state.transfers.hoverTarget.IsZero() {
+		t.Fatal("leaving the trigger and card did not close and reset the preview")
+	}
+}
+
+func TestCompactTransferRowsIncludeEveryTaskRegardlessOfSavedFilters(t *testing.T) {
+	state := transferPreviewState(t)
+	state.transfers.filter = transferFilterFailed
+	state.transfers.direction = transferUpload
+	state.transfers.query = "not-present"
+	state.describeTransferSummary()
+
+	want := []int{4, 3, 2, 1} // running, waiting, failed, completed
+	if len(state.transfers.compactRows) != len(want) {
+		t.Fatalf("compact rows = %d, want %d", len(state.transfers.compactRows), len(want))
+	}
+	for index, id := range want {
+		entry := &state.transfers.entries[state.transfers.compactRows[index]]
+		if entry.id != id {
+			t.Fatalf("compact row %d = task %d, want %d", index, entry.id, id)
+		}
+	}
+
+	state.transfers.entries[1].removed = true
+	state.describeTransferSummary()
+	if len(state.transfers.compactRows) != 3 {
+		t.Fatalf("removed task remains in compact rows: %v", state.transfers.compactRows)
+	}
+}
+
+// TestCompactTransferHeightGrowsWithTasksUpToThree keeps the notice from growing
+// with the history: each task adds a row until three show, and no more after.
+func TestCompactTransferHeightGrowsWithTasksUpToThree(t *testing.T) {
+	state := transferPreviewState(t)
+	var heights []float32
+	for count := 1; count <= len(state.transfers.entries); count++ {
+		state.transfers.entries = state.transfers.entries[:count]
+		state.describeTransferSummary()
+		heights = append(heights, state.transfers.compactPreferredHeight())
+	}
+	for i := 1; i < len(heights); i++ {
+		if i < compactTransferVisibleRows && heights[i] <= heights[i-1] {
+			t.Fatalf("%d tasks are no taller than %d: %v", i+1, i, heights)
+		}
+		if i >= compactTransferVisibleRows && heights[i] != heights[i-1] {
+			t.Fatalf("task %d changed the height past the %d rows that show: %v", i+1, compactTransferVisibleRows, heights)
+		}
+	}
 }
 
 func TestTransferCenterUsesReadableUnitsAndKeepsOtherConnections(t *testing.T) {
@@ -420,21 +530,21 @@ func TestTransferCenterUploadOpensAndPreservesTheFilter(t *testing.T) {
 	})
 }
 
-func TestQueuedTransferDoesNotOpenCollapsedWaitingGroup(t *testing.T) {
+func TestQueuedTransferOpensCompactCardWithCollapsedWaitingGroup(t *testing.T) {
 	state, _, _, _ := openTestSFTP(t)
 	state.transfers.filter = transferFilterWaiting
 	state.transfers.groups[transferFilterWaiting].collapsed = true
 
 	state.openTransferCenterForQueued()
-	if state.transfers.open {
-		t.Fatal("queued transfer opened the center with its waiting group collapsed")
+	if !state.transfers.open || !state.transfers.compact || !state.transfers.groups[transferFilterWaiting].collapsed {
+		t.Fatal("queued transfer did not show a compact card while preserving the collapsed group")
 	}
 }
 
 func TestTransferCenterFilterSelectionPreservedAcrossReopenAndSaved(t *testing.T) {
 	state, session, _, _ := openTestSFTP(t)
 
-	for _, chosenFilter := range []int{transferFilterRunning, transferFilterWaiting, transferFilterEnded, transferFilterFailed, transferFilterAll} {
+	for _, chosenFilter := range []int{transferFilterRunning, transferFilterWaiting, transferFilterEnded, transferFilterFailed, transferFilterAll, transferFilterPending} {
 		local := filepath.Join(t.TempDir(), fmt.Sprintf("upload-%d.txt", chosenFilter))
 		if err := os.WriteFile(local, []byte("hello"), 0o600); err != nil {
 			t.Fatal(err)
@@ -460,11 +570,10 @@ func TestTransferCenterFilterSelectionPreservedAcrossReopenAndSaved(t *testing.T
 		}
 		state.Click(hitTransfersClose)
 
-		// Queue an upload. The center opens only for a filter that shows queued jobs.
+		// The compact card opens regardless of the full history's saved filter.
 		state.queueSFTPUpload(session.files, local, false)
-		wantOpen := transferFilterShows(chosenFilter, sftpclient.TransferSnapshot{State: sftpclient.TransferQueued})
-		if state.transfers.open != wantOpen || state.transfers.filter != chosenFilter {
-			t.Fatalf("upload: open=%v want %v, filter=%d want %d", state.transfers.open, wantOpen, state.transfers.filter, chosenFilter)
+		if !state.transfers.open || !state.transfers.compact || state.transfers.filter != chosenFilter {
+			t.Fatalf("upload: open=%v compact=%v, filter=%d want %d", state.transfers.open, state.transfers.compact, state.transfers.filter, chosenFilter)
 		}
 		if state.transfers.open && state.transfers.scroll != 0 {
 			t.Fatalf("upload left the open center scrolled to %v", state.transfers.scroll)
@@ -609,10 +718,10 @@ func TestTransferPreviewKeepsTheOldCardPlacement(t *testing.T) {
 		t.Fatal("the preview has no card")
 	}
 	align := max(4, min(row.Bounds.Width*0.55, 190))
-	if wantLeft := row.Bounds.X + align; cardHit.Bounds.X != wantLeft {
+	if wantLeft := row.Bounds.X + align; math.Abs(float64(cardHit.Bounds.X-wantLeft)) > 0.001 {
 		t.Fatalf("preview starts at %v, want %v (the old align offset)", cardHit.Bounds.X, wantLeft)
 	}
-	if wantTop := row.Bounds.Y + row.Bounds.Height + 3; cardHit.Bounds.Y != wantTop {
+	if wantTop := row.Bounds.Y + row.Bounds.Height + 3; math.Abs(float64(cardHit.Bounds.Y-wantTop)) > 0.001 {
 		t.Fatalf("preview top = %v, want %v (3px under the trigger)", cardHit.Bounds.Y, wantTop)
 	}
 }

@@ -135,6 +135,16 @@ func (state *State) closeCommandPalette() {
 	state.commandPalette.scroll = 0
 }
 
+// dismissCommandPalette closes the palette on cancellation and returns keyboard
+// focus to the terminal when cancelling from a terminal page rather than
+// leaving focus on the toolbar button that opened the picker.
+func (state *State) dismissCommandPalette() {
+	state.closeCommandPalette()
+	if state.terminalPage() {
+		state.returnKeyboardToTerminal()
+	}
+}
+
 func (state *State) rebuildCommandPalette() {
 	state.ensureWorkspaceDeck()
 	palette := &state.commandPalette
@@ -153,21 +163,42 @@ func (state *State) rebuildCommandPalette() {
 	// sidebar also names each page here, and each page's label is the one the
 	// sidebar shows. A page added there is reachable from the palette without
 	// being added a second time, which is how the monitor page went missing.
-	for _, page := range sidebarPages {
-		palette.add(state.navPageLabel(page.page), page.id)
+	// The terminal-only window lists none of the pages, and none of the host
+	// and panel commands: only the terminal's own, and the way back.
+	full := !state.terminalOnly
+	if full {
+		for _, page := range sidebarPages {
+			palette.add(state.navPageLabel(page.page), page.id)
+		}
 	}
-	palette.add(messages.NavSettings, hitSettings)
+	if !state.elevated {
+		palette.add(messages.NavSettings, hitSettings)
+		if full {
+			palette.add(messages.SettingsInterfaceTerminalOnlyOn, hitTerminalOnlyToggle)
+		} else {
+			palette.add(messages.SettingsInterfaceTerminalOnlyOff, hitTerminalOnlyToggle)
+		}
+	}
 	state.devAddPaletteCommands(palette)
 	if state.options.NewWindow != nil {
 		palette.add(messages.NewWindow, hitNewWindow)
 	}
 	palette.add(messages.LocalTerminal, hitLocalTerminal)
-	palette.add(messages.NewHost, hitAddHost)
-	palette.add(messages.SSHConfigImport, hitImportSSHConfig)
-	palette.add(messages.Tools.ImportSessions, hitImportSessions)
+	if state.canStartElevated() {
+		palette.add(messages.LocalTerminalElevated, hitLocalTerminalElevated)
+	}
+	if full {
+		palette.add(messages.NewHost, hitAddHost)
+		palette.add(messages.SSHConfigImport, hitImportSSHConfig)
+		palette.add(messages.Tools.ImportSessions, hitImportSessions)
+	}
 	if state.deck.ActiveWorkspace() != 0 {
-		palette.add(messages.HostsPanel.Toggle, hitHostsPanel)
-		palette.add(messages.AIPanel.Toggle, hitAIToggle)
+		if full {
+			palette.add(messages.HostsPanel.Toggle, hitHostsPanel)
+		}
+		if !state.elevated {
+			palette.add(messages.AIPanel.Toggle, hitAIToggle)
+		}
 	}
 	if _, ok := state.sessionByIDPointer(state.activeSessionID); ok {
 		palette.add(messages.PanePrevious, hitPanePrevious)
@@ -181,30 +212,39 @@ func (state *State) rebuildCommandPalette() {
 			palette.add(messages.PaneMaximizeToggle, hitPaneMaximize)
 		}
 		palette.add(messages.MenuRenameTerminal, hitPaneRename)
-		palette.add(messages.SFTPOpen, hitSFTPOpen)
-		if session, _ := state.sessionByIDPointer(state.activeSessionID); session != nil {
+		if full {
+			palette.add(messages.SFTPOpen, hitSFTPOpen)
+		}
+		if session, _ := state.sessionByIDPointer(state.activeSessionID); session != nil && full {
 			if session.canViewRemoteLogs() {
 				palette.add(messages.RemoteLogs.Title, hitServerLogs)
+			}
+			if muxHost(session) {
+				palette.add(messages.Mux.Title, hitMuxToggle)
 			}
 			if _, ok := state.localProxyTarget(session); ok && !session.host.isDesktop() {
 				palette.addDetailed(messages.LocalProxy.Title, state.sessionAddress(session.host), hitLocalProxyOpen)
 			}
 		}
-		if session, _ := state.sessionByIDPointer(state.activeSessionID); session != nil && state.remoteToolsOffered(session) {
+		if session, _ := state.sessionByIDPointer(state.activeSessionID); session != nil && full && state.remoteToolsOffered(session) {
 			palette.add(messages.Tools.RemoteMenu, hitRemoteToolsOpen)
 		}
 		palette.add(messages.History.Title, hitHistoryOpen)
 		palette.add(messages.Completion.Title, hitCompletionOpen)
 		palette.add(messages.ConnRetry, hitConnRetry)
 		palette.add(messages.ConnExportLog, hitConnExport)
-		if state.paneInSplit(state.activeSessionID) {
-			label := messages.Tools.BroadcastStart
-			if state.broadcasting(state.activeSessionID) {
-				label = messages.Tools.BroadcastStop
+		if state.broadcastOn() {
+			palette.add(messages.Tools.BroadcastStop, hitBroadcastTab)
+		} else {
+			if state.paneInSplit(state.activeSessionID) {
+				palette.add(messages.Tools.BroadcastStart, hitBroadcastTab)
 			}
-			palette.add(label, hitBroadcast)
+			palette.add(messages.Tools.BroadcastAllStart, hitBroadcastAll)
 		}
 		for index, entry := range state.snippets.list {
+			if !full {
+				break
+			}
 			palette.addDetailed(fmt.Sprintf(messages.Tools.SnippetPaletteFmt, entry.Name), snippetDetail(&entry), hitSnippetSendList.At(index))
 		}
 	}
@@ -330,7 +370,11 @@ func (state *State) scrollCommandPalette(event gfx.ScrollEvent) gfx.EventResult 
 	state.refreshCommandPalette()
 	palette := &state.commandPalette
 	before, selected := palette.scroll, palette.selected
-	palette.scroll = min(max(palette.scroll+event.StepY(commandPaletteRowStep), 0), palette.maxScroll())
+	step := event.StepY(commandPaletteRowStep)
+	if event.Pages != 0 {
+		step = event.StepYIn(commandPaletteRowStep, palette.listRect.Height)
+	}
+	palette.scroll = min(max(palette.scroll+step, 0), palette.maxScroll())
 	if palette.scrollState != nil {
 		palette.scrollState.ScrollTo(palette.scroll)
 	}
@@ -348,7 +392,7 @@ func (state *State) scrollCommandPalette(event gfx.ScrollEvent) gfx.EventResult 
 func (state *State) clickCommandPalette(id gfx.ID) {
 	switch id {
 	case hitCommandPaletteDismiss, hitCommandPaletteClose:
-		state.closeCommandPalette()
+		state.dismissCommandPalette()
 	case hitCommandsBarToggle:
 		// The bar's checkbox is a control of the picker's chrome, not a row of
 		// its searchable list. It switches in place without closing the dialog.
@@ -360,6 +404,9 @@ func (state *State) clickCommandPalette(id gfx.ID) {
 		state.editLocalShortcut("")
 	default:
 		if state.clickSnippetSend(id) {
+			return
+		}
+		if (id == hitConnectPickLocalElevated || id.Scope() == hitConnectPickShellElevated) && state.startElevatedFromPicker(id) {
 			return
 		}
 		if id == hitConnectPickShellPicker {
@@ -417,6 +464,9 @@ func (state *State) executeCommandPalette(visible int) {
 	// The entry stands for the row rather than being it, so the row's icon stays
 	// still: only a click on the row itself plays its motion.
 	state.click(target, false)
+	if state.modal == modalNone && state.terminalPage() && state.pendingFocus.IsZero() {
+		state.returnKeyboardToTerminal()
+	}
 }
 
 func (state *State) commandPalettePointer(event gfx.PointerEvent) (gfx.EventResult, bool) {
@@ -460,8 +510,8 @@ func (state *State) commandPaletteKey(event gfx.KeyEvent) (gfx.EventResult, bool
 	state.refreshCommandPalette()
 	palette := &state.commandPalette
 	if event.Key == gfx.KeyEscape {
-		state.closeCommandPalette()
-		return gfx.EventResult{Handled: true, Repaint: true}, true
+		state.dismissCommandPalette()
+		return gfx.EventResult{Handled: true, Repaint: true, Focus: state.modalReturnFocus()}, true
 	}
 	// WindowConfig gives the controls the workbench page declares their own keys:
 	// the sort switch's arrows are the page's roving, and the rest of its keys
@@ -489,13 +539,21 @@ func (state *State) commandPaletteKey(event gfx.KeyEvent) (gfx.EventResult, bool
 	if !inSearch && !inItems {
 		return gfx.EventResult{}, false
 	}
+	// Shift+Enter opens the chosen shell with administrator rights, as the
+	// shield beside the row does.
+	if palette.connect && event.Key == gfx.KeyEnter && event.Modifiers&gfx.ModifierShift != 0 && !event.Repeat &&
+		palette.selected >= 0 && palette.selected < len(palette.visible) {
+		if state.startElevatedFromPicker(palette.entries[palette.visible[palette.selected]].target) {
+			return gfx.EventResult{Handled: true, Repaint: true, Focus: state.modalReturnFocus()}, true
+		}
+	}
 	if inSearch && event.Key == gfx.KeyEnter && !event.Repeat {
 		state.executeCommandPalette(palette.selected)
-		return gfx.EventResult{Handled: true, Repaint: true, Focus: state.modalSearchFocus()}, true
+		return gfx.EventResult{Handled: true, Repaint: true, Focus: state.modalReturnFocus()}, true
 	}
 	if inItems && (event.Key == gfx.KeyEnter || event.Key == gfx.KeySpace) && !event.Repeat {
 		state.executeCommandPalette(palette.selected)
-		return gfx.EventResult{Handled: true, Repaint: true, Focus: state.modalSearchFocus()}, true
+		return gfx.EventResult{Handled: true, Repaint: true, Focus: state.modalReturnFocus()}, true
 	}
 	row := palette.selected
 	if palette.snippets && !event.Repeat && row >= 0 && row < len(palette.visible) {
@@ -582,11 +640,14 @@ func (state *State) commandPaletteKey(event gfx.KeyEvent) (gfx.EventResult, bool
 	return gfx.EventResult{}, false
 }
 
-// modalSearchFocus is where the keyboard goes when a palette command has opened
-// a picker with a search field of its own; otherwise it asks for nothing.
-func (state *State) modalSearchFocus() gfx.ID {
+// modalReturnFocus resolves where keyboard focus should land once a command
+// palette action or dismissal finishes.
+func (state *State) modalReturnFocus() gfx.ID {
 	if state.modal == modalHistory {
 		return hitHistorySearch
+	}
+	if state.modal == modalNone && state.terminalPage() {
+		return state.pendingFocus
 	}
 	return gfx.ID{}
 }

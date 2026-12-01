@@ -157,6 +157,12 @@ type Session interface {
 	// rectangles, so the cost of a call follows what changed and not the picture's
 	// size.
 	Present(dst Presenter) bool
+	// Snapshot copies the whole current picture into dst, growing it when it
+	// is too small, as BGRA rows width*4 bytes apart (the fourth byte is not
+	// meaningful), and returns it with the picture's size: zero before the
+	// first picture. It may be called from any goroutine and does not touch
+	// what Present has yet to deliver.
+	Snapshot(dst []byte) (pix []byte, width, height int)
 	// Done is closed when the connection has ended; Err then says why (nil for a
 	// close requested by Close).
 	Done() <-chan struct{}
@@ -229,6 +235,47 @@ type FileReceiver interface {
 	CancelReceivingFiles()
 }
 
+// FileListing is one entry of the file list a remote system's clipboard holds:
+// Name is the path inside the copied selection (`\` separated), Size is the
+// length the server named, and Dir says the entry is a folder.
+type FileListing struct {
+	Name string
+	Size int64
+	Dir  bool
+}
+
+// ClipboardFileList is a remote clipboard's file list, or why none arrived.
+type ClipboardFileList struct {
+	Files []FileListing
+	// Version names this list: a read, release or download of it passes it back,
+	// so one that has since been replaced is left alone.
+	Version uint64
+	Err     error
+}
+
+// FileLister is a Session that can take the file list the remote system put on
+// its clipboard and leave the content on the server until a paste here reads
+// it. The workbench promises the files to the local clipboard (Windows), so a
+// copy inside the remote session transfers nothing until it is pasted; the
+// promise reads the content a range at a time.
+type FileLister interface {
+	Session
+	// RemoteFileList returns the list the remote clipboard delivered since the
+	// previous call, if any.
+	RemoteFileList() (ClipboardFileList, bool)
+	// ReadRemoteFile returns up to length bytes at offset of the file at index
+	// of the list called version. It blocks until the server answers.
+	ReadRemoteFile(version uint64, index int, offset int64, length int) ([]byte, error)
+	// ReleaseRemoteFileList drops the list called version and lets the server's
+	// clipboard data go, once the local clipboard no longer holds the promise.
+	// A newer list is left alone.
+	ReleaseRemoteFileList(version uint64)
+	// DownloadRemoteFileList reads the list called version into a staging
+	// directory instead, for a caller that decided not to promise it; the files
+	// then arrive through FileReceiver. It fails when the list is gone.
+	DownloadRemoteFileList(version uint64) error
+}
+
 // FileProgress is how far files being received have come.
 type FileProgress struct {
 	// Name is the entry being saved, a `/` separated path inside the selection.
@@ -296,6 +343,32 @@ type Resizer interface {
 	Resize(width, height int, scale float32) error
 }
 
+// Monitor is one display of a multi-monitor desktop, in the pixels of the
+// remote desktop. The primary monitor's top-left corner is the origin, so a
+// monitor left of or above it has a negative X or Y.
+type Monitor struct {
+	X, Y, Width, Height int
+	// Scale is the interface scale the server draws this monitor at (see
+	// Options.Scale).
+	Scale float32
+	// Primary marks the monitor the origin is on; exactly one is primary.
+	Primary bool
+}
+
+// MonitorResizer is a Resizer whose server can show several monitors as one
+// desktop, as the RDP display channel does. A Resize afterwards returns the
+// desktop to one monitor.
+type MonitorResizer interface {
+	Resizer
+	// MaxMonitors is how many monitors the server accepts: zero until its
+	// display channel is open, one for a server that takes a single monitor.
+	MaxMonitors() int
+	// ResizeMonitors asks for the desktop the monitors make together, kept
+	// in the running session. The new size arrives through Present, when the
+	// server has made it.
+	ResizeMonitors(monitors []Monitor) error
+}
+
 // QualityAdjuster is a Session whose colour depth and encoding can change while
 // it runs, without a new connection (VNC). RDP fixes both in its handshake and
 // is not one: a change there needs the session opened again.
@@ -331,21 +404,33 @@ const (
 // PointerShape is a pointer as the remote system paints it: BGRA rows, top
 // down, the color not multiplied by alpha, with the hotspot that names which
 // pixel of it is the pointer's point.
+//
+// Invert, when not empty, holds one entry per pixel for those that show the
+// inverse of the picture behind them instead of a color: the remote's
+// monochrome inverting pointer, whose body is white over a dark picture and
+// black over a light one. A static system cursor cannot express that, so the
+// workbench makes a picture of the shape for the pointer's place, each
+// inverting pixel the inverse of the picture under it, and hands that to the
+// system as the pointer; the BGRA entry there is transparent and says nothing.
 type PointerShape struct {
 	Width, Height int
 	HotX, HotY    int
 	BGRA          []byte
+	Invert        []bool
 }
 
 // PointerSource is a Session whose remote system names its pointer's shape.
-// The workbench has the system draw the bitmap as the local pointer over the
-// picture, the way a native client of that system would.
+// The workbench hands the bitmap to the system as the local pointer over the
+// picture, which draws and moves it like any pointer. A shape with inverting
+// pixels becomes a picture made for the pointer's place, so it follows what
+// lies under the pointer.
 type PointerSource interface {
 	Session
 	// PointerShape returns what the remote last said about its pointer, the
 	// shape itself when the kind is PointerBitmap, and a version that changes
-	// whenever the answer does. The BGRA bytes belong to the caller: a session
-	// makes new ones for every shape and never writes to them again.
+	// whenever the answer does. The BGRA bytes and the invert mask belong to
+	// the caller: a session makes new ones for every shape and never writes to
+	// them again.
 	PointerShape() (PointerKind, PointerShape, int)
 }
 
@@ -370,11 +455,22 @@ type Options struct {
 	// Clipboard allows the clipboard to cross in both directions. Off, the
 	// backend neither sends the local clipboard nor keeps the remote's.
 	Clipboard bool
+	// DeferClipboardFiles asks a backend whose protocol can do it to deliver
+	// the remote clipboard's file list without its content, so a local paste
+	// reads the content later (see FileLister). A backend that cannot leaves it
+	// false and downloads as usual; the workbench only asks where the platform
+	// can put promised files on the clipboard.
+	DeferClipboardFiles bool
 	// Audio plays the remote system's sound on this computer's default output
 	// device. Off, the backend asks the server for no audio at all. A machine
 	// whose device cannot be opened, or whose server offers no PCM format,
 	// simply plays nothing; the connection is unaffected.
 	Audio bool
+	// Microphone redirects this computer's default input device to the remote
+	// system when the backend supports it (RDP). Off, the backend asks the
+	// server for no microphone redirection. A machine whose input device cannot
+	// be opened simply sends no microphone audio; the connection is unaffected.
+	Microphone bool
 	// Console asks an RDP server for its console (administrative) session
 	// instead of a new one, as mstsc /admin does. Windows decides whether the
 	// request is granted: the account still needs the right to log on, and what

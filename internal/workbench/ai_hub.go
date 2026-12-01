@@ -21,6 +21,16 @@ import (
 	"motty/internal/buildinfo"
 )
 
+// mcpDefaultPort is the loopback port the HTTP server prefers while the
+// settings remember no port of their own. A client's configuration names the
+// address once and is never asked for it again, so a copy that starts without a
+// remembered port — a new or emptied data directory, a second copy of the
+// application, a profile of its own — has to land on the same address as every
+// other one instead of on whatever the system offers that day. The port sits
+// above the privileged range so the server can open it, and below the system's
+// ephemeral range (from 32768) so an outgoing connection cannot take it.
+const mcpDefaultPort = 17890
+
 // AIHub serves the assistant's tools to external agents (MCP clients such as
 // Claude Code) for every window of the application. It is off until the user
 // turns it on in Settings, listens only on the loopback interface, and every
@@ -32,6 +42,9 @@ import (
 type AIHub struct {
 	path    string // the AI database
 	outputs gate.OutputStore
+	// consent is the remote desktops whose screen the user agreed to send to
+	// an external client, for as long as the hub runs.
+	consent gate.Consent
 	// lifetime ends when the hub closes. A watch callback that asks a window
 	// for data must stop waiting then: Close waits for the watch to stop, and
 	// the window thread may be the goroutine doing the closing.
@@ -178,16 +191,13 @@ func (hub *AIHub) start(token string, mode gate.Mode, port int) error {
 	catalog := tools.All()
 	catalog = append(catalog, tools.ExternalNotes(mode == gate.ModeAllowAll)...)
 	server, err := mcp.New(mcp.Config{
-		Token: token, Gate: hub.gate, ServerName: "motty", Version: "1",
+		Token: token, Dispatch: hub.dispatch, ServerName: "motty", Version: "1",
 		CallTimeout: mcpCallTimeout, Tools: catalog,
 	})
 	if err != nil {
 		return err
 	}
-	listener, err := mcp.Listen(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil && port != 0 {
-		listener, err = mcp.Listen("127.0.0.1:0") // the remembered port is taken
-	}
+	listener, err := listenMCP(port)
 	if err != nil {
 		return err
 	}
@@ -205,6 +215,36 @@ func (hub *AIHub) start(token string, mode gate.Mode, port int) error {
 		_ = server.Serve(listener)
 	}()
 	return nil
+}
+
+// listenMCP opens the loopback listener on the first of mcpHTTPPorts that the
+// system gives up. A port another program holds is the reason to try the next
+// one, so only the last error is worth reporting.
+func listenMCP(remembered int) (net.Listener, error) {
+	var err error
+	for _, port := range mcpHTTPPorts(remembered) {
+		var listener net.Listener
+		listener, err = mcp.Listen(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err == nil {
+			return listener, nil
+		}
+	}
+	return nil, err
+}
+
+// mcpHTTPPorts lists the ports to try in order: the remembered one when it is a
+// usable port, the default every copy of the application shares, and 0 for
+// whatever the system offers. The default stays ahead of 0 so a port another
+// program took moves the address to the shared one rather than away from it.
+func mcpHTTPPorts(remembered int) []int {
+	ports := make([]int, 0, 3)
+	if remembered > 0 && remembered < 65536 {
+		ports = append(ports, remembered)
+	}
+	if len(ports) == 0 || ports[0] != mcpDefaultPort {
+		ports = append(ports, mcpDefaultPort)
+	}
+	return append(ports, 0)
 }
 
 func (hub *AIHub) stop() {
@@ -342,6 +382,17 @@ func (hub *AIHub) publishEndpoint() {
 	}
 }
 
+// dispatch checks the profile before serving even cached tool outputs.
+func (hub *AIHub) dispatch(ctx context.Context, name string, raw []byte) gate.Result {
+	hub.mu.Lock()
+	locked := len(hub.windows) == 0 || hub.windows[0].state.appAccessBlocked()
+	hub.mu.Unlock()
+	if locked {
+		return gate.Result{Text: errAppLocked.Error(), IsError: true, Denied: true}
+	}
+	return hub.gate().Run(ctx, name, raw)
+}
+
 // gate is the Gate for the next request: the hub's backend over all windows, an
 // external caller's limits, and questions shown in a window.
 func (hub *AIHub) gate() gate.Gate {
@@ -351,6 +402,7 @@ func (hub *AIHub) gate() gate.Gate {
 	return gate.Gate{
 		Backend:              hubBackend{hub},
 		Outputs:              &hub.outputs,
+		Consent:              &hub.consent,
 		Policy:               risk.Policy{Enabled: true, AutoUpTo: risk.Low},
 		Mode:                 mode,
 		Approver:             hub.approve,
@@ -540,6 +592,24 @@ func (b hubBackend) target(ctx context.Context, handle string) (*aiBackend, stri
 		return nil, "", err
 	}
 	return window.state.ai.backend, local, nil
+}
+
+func (b hubBackend) DesktopScreenshot(ctx context.Context, args tools.DesktopScreenshotArgs) (gate.DesktopCapture, error) {
+	backend, local, err := b.target(ctx, args.Session)
+	if err != nil {
+		return gate.DesktopCapture{}, err
+	}
+	args.Session = local
+	return backend.DesktopScreenshot(ctx, args)
+}
+
+func (b hubBackend) DesktopAct(ctx context.Context, args tools.DesktopActArgs) (gate.DesktopActResult, error) {
+	backend, local, err := b.target(ctx, args.Session)
+	if err != nil {
+		return gate.DesktopActResult{}, err
+	}
+	args.Session = local
+	return backend.DesktopAct(ctx, args)
 }
 
 func (b hubBackend) ReadTerminal(ctx context.Context, args tools.TerminalReadArgs) (string, error) {
