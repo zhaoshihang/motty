@@ -91,11 +91,17 @@ type Host struct {
 	// NoHistory keeps what is typed in this host's terminals out of the command
 	// history, whatever the global switch says.
 	NoHistory bool
+	// SetEnv holds one literal NAME=value per line for the SSH shell.
+	SetEnv string
 	// LoginCommand is typed into each new shell of an SSH host once it is ready
 	// for input, as the user would type it. One or more lines, empty for none.
 	LoginCommand       string
 	LoginCommandPolicy loginFailurePolicy
-	RemoteLogPaths     []remoteLogPath
+	// LoginPrompt is the pattern of the shell prompt the login command waits
+	// for before typing each line, where the shell does not report its prompt
+	// itself. Empty keeps the quiet-output rule.
+	LoginPrompt    string
+	RemoteLogPaths []remoteLogPath
 	// Encoding is the character set of the remote shell's byte stream. Empty
 	// means UTF-8. A legacy server whose LANG names GB18030, Big5 or Shift_JIS
 	// needs its output decoded and its input encoded with that charset.
@@ -141,6 +147,10 @@ type Host struct {
 	// with no TLS or NLA, for a server that requires it. LegacyTLS is an RDP
 	// host's too: the TLS offer includes the RSA key exchange suites (AES-CBC
 	// and AES-GCM) that an old server offers and Go leaves out by default.
+	// RawNTLM is an RDP host's too: CredSSP starts with unwrapped NTLM tokens
+	// for a server whose SPNEGO support is broken. NoH264 is an RDP host's
+	// too: the connection does not offer H.264, and the server paints with
+	// RemoteFX or ClearCodec.
 	// Chromeless is a desktop host's: its page shows the picture alone,
 	// without the bar above it and the status line under it.
 	ViaSSH           bool
@@ -152,6 +162,8 @@ type Host struct {
 	StandardSecurity bool
 	TLSOnly          bool // use TLS without CredSSP
 	LegacyTLS        bool
+	RawNTLM          bool
+	NoH264           bool
 	Chromeless       bool
 	// ColorDepth, PreferredEncoding and Effects are a remote desktop host's
 	// quality and bandwidth choices; the zero values are what a host has always
@@ -186,6 +198,7 @@ type Host struct {
 type reuseHostPolicy struct {
 	line             serial.Settings
 	backspace        backspaceKey
+	setEnv           string
 	encoding         string
 	user             string
 	localShell       string
@@ -201,6 +214,8 @@ type reuseHostPolicy struct {
 	standardSecurity bool
 	tlsOnly          bool
 	legacyTLS        bool
+	rawNTLM          bool
+	noH264           bool
 	interactiveOnly  bool
 	deviceConsole    bool
 	colorDepth       int
@@ -212,10 +227,10 @@ type reuseHostPolicy struct {
 }
 
 func reusePolicyFor(host Host) reuseHostPolicy {
-	policy := reuseHostPolicy{line: host.Line, backspace: host.Backspace, encoding: host.Encoding, user: host.User,
+	policy := reuseHostPolicy{line: host.Line, backspace: host.Backspace, setEnv: host.SetEnv, encoding: host.Encoding, user: host.User,
 		localShell: host.localShell, viaSSH: host.ViaSSH, clipboard: host.Clipboard,
 		console: host.Console, noAudio: host.NoAudio, microphone: host.Microphone, allMonitors: host.AllMonitors, standardSecurity: host.StandardSecurity,
-		tlsOnly: host.TLSOnly, legacyTLS: host.LegacyTLS, interactiveOnly: host.InteractiveOnly, deviceConsole: host.DeviceConsole,
+		tlsOnly: host.TLSOnly, legacyTLS: host.LegacyTLS, rawNTLM: host.RawNTLM, noH264: host.NoH264, interactiveOnly: host.InteractiveOnly, deviceConsole: host.DeviceConsole,
 		colorDepth: host.ColorDepth, desktopEncoding: host.PreferredEncoding, effects: host.desktopEffects(),
 		desktopWidth: host.DesktopWidth, desktopHeight: host.DesktopHeight, desktopScale: host.DesktopScale}
 	if host.isWSL() {
@@ -371,6 +386,11 @@ type Session struct {
 	// refuses the borrowed shell, the tab connects on its own and asks that tab
 	// for the password it was let in with, so the same account is not typed twice.
 	sharedFrom uint32
+	// splitFrom is the pane this one was split from. A split repeats the shell
+	// beside it, so it borrows that pane's transport; every other session dials
+	// its own, since a bastion binds a transport to the asset picked on it and
+	// another tab of the same host must still see the menu.
+	splitFrom uint32
 	// typedPassword is the account password this tab's connection was answered
 	// with, kept in memory for as long as the connection stands: typedPending*
 	// is the answer still waiting for the server's acceptance. inheritedPassword
@@ -462,6 +482,7 @@ type Session struct {
 	serverVersion string
 	method        string
 	err           error  // why the connection or its shell failed
+	agentErr      error  // why the ssh-agent supplied no key, when the login depended on it
 	shellFailed   bool   // err came from asking for the shell
 	restored      bool   // tab metadata was restored without opening a connection
 	autoRestore   bool   // the connection in progress was started by restoring the session

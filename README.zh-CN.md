@@ -109,10 +109,8 @@ AUR 和 `.AppImage` 暂不提供。
 也可以用包管理器安装：
 
 ```sh
-brew install --cask t8y2/tap/motty
+brew install --cask motty
 ```
-
-如果 Homebrew 提示要先信任这个 tap，执行一次 `brew trust t8y2/tap`。
 
 ```powershell
 scoop bucket add t8y2 https://github.com/t8y2/scoop-bucket
@@ -152,6 +150,8 @@ PowerShell 里输入 `wsl`：只有 Motty 自己启动的 Shell 才能上报所�
 从命令行或文件管理器运行 `motty --dir "项目 A"`，即可在指定目录打开本地终端。
 相对路径以调用方的工作目录为准。也可以用 `motty --local-shell=powershell --dir "项目 A"`
 指定 Shell。省略目录或目录不存在时，沿用原有起始目录设置。已有普通权限的 Motty 实例时，终端会在新窗口打开。
+添加 `--reuse-window` 可在最近打开的 Motty 窗口中新建标签页，并将窗口带到前台，
+例如 `motty --reuse-window --dir "项目 A"`。首次启动时会照常打开窗口。
 
 Windows 11 上，右键文件夹或文件夹内的空白处，在第一层菜单选择 **在此处打开 Motty Dev 终端**。
 资源管理器决定它与“在终端中打开”等项目的顺序。Windows 11 22H2 起也支持右键盘符。

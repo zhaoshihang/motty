@@ -20,19 +20,21 @@ func TestEverySavedStateFieldIsSharedOrKeptOnThisDevice(t *testing.T) {
 	ownDevice := map[string]bool{
 		"notes_view": true, "note_sidebars": true, "recent_connect_sort": true, "recent_connections": true,
 		"monitor_panels": true, "monitor_active": true,
-		"language": true, "theme": true, "corners": true, "terminal_transparency": true, "icon_color": true, "network_proxy": true, "terminal_font_size": true, "text_scale": true, "interface_text_size": true, "interface_font": true, "interface_font_main_weight": true, "interface_font_bold_weight": true, "terminal_font_face": true, "terminal_font_family": true, "terminal_font_main_weight": true, "terminal_font_bold_weight": true, "terminal_font_fallbacks": true,
+		"language": true, "theme": true, "corners": true, "terminal_transparency": true, "d3d11_low_memory_uploads": true, "icon_color": true, "network_proxy": true, "terminal_font_size": true, "text_scale": true, "interface_text_size": true, "interface_font": true, "interface_font_main_weight": true, "interface_font_bold_weight": true, "terminal_font_face": true, "terminal_font_family": true, "terminal_font_main_weight": true, "terminal_font_bold_weight": true, "terminal_font_fallbacks": true,
 		"restore_connect": true, "share_connections": true, "update_check": true, "close_action": true, "keep_windows_on_exit": true, "relaunch_action": true, "tray_hint_shown": true, "update_skipped": true, "ai_panel_width": true, "ai_composer_height": true,
 		// Whether the icon shows in this computer's notification area is its
 		// own choice, like the close action above.
 		"tray_icon_off":       true,
 		"explorer_menu_setup": true,
-		"panel_docks":         true,
 
 		// Which host an update is downloaded from depends on the network this
 		// computer is on, like its proxy: another device picks its own.
 		"update_source":    true, "update_address": true,
 		"ssh_browser":      true,
 		"sftp_panel_width": true, "monitor_panel_width": true,
+		// The edge each side panel docks to and its height at the bottom are
+		// this window's layout, like the panel widths.
+		"panel_docks": true,
 		// Legacy mirrors remain local; the canonical values travel in toolbars.
 		"terminal_toolbar_position": true,
 		"terminal_toolbar_size":     true,
@@ -52,7 +54,7 @@ func TestEverySavedStateFieldIsSharedOrKeptOnThisDevice(t *testing.T) {
 		"mux_panel_open": true, "mux_panel_width": true, "mux_kind": true,
 		"background": true, "snippet_shortcuts": true,
 		"background_output_alerts": true,
-		"tab_orientation":          true, "vertical_tabs_auto_hide": true,
+		"tab_orientation":          true, "horizontal_tab_width": true, "vertical_tabs_auto_hide": true,
 
 		// Whether the fullscreen desktop's bar stays pinned, and the edge it is
 		// docked to, are this computer's own presentation choices, like the
@@ -81,8 +83,10 @@ func TestEverySavedStateFieldIsSharedOrKeptOnThisDevice(t *testing.T) {
 		// The commands a computer's local shells type when they start name its own
 		// shells and set up its own locale, so another device keeps its own.
 		"local_startup_commands": true,
-		"local_shell_args":       true,
-		"local_shortcuts":        true,
+		// Launch arguments name this computer's shell programs, like the
+		// startup commands above.
+		"local_shell_args": true,
+		"local_shortcuts":  true,
 		// Whether the command bar shows, where it docks, which groups it filters
 		// and how it orders them are this computer's own layout, not a
 		// preference to sync.

@@ -32,6 +32,10 @@ var (
 	hitDialogTLSOnlyHelp          = tree.ID(hostProtocolUiHits, "dialog-tls-only-help")
 	hitDialogLegacyTLS            = tree.ID(hostProtocolUiHits, "dialog-legacy-tls")
 	hitDialogLegacyTLSHelp        = tree.ID(hostProtocolUiHits, "dialog-legacy-tls-help")
+	hitDialogRawNTLM              = tree.ID(hostProtocolUiHits, "dialog-raw-ntlm")
+	hitDialogRawNTLMHelp          = tree.ID(hostProtocolUiHits, "dialog-raw-ntlm-help")
+	hitDialogH264                 = tree.ID(hostProtocolUiHits, "dialog-h264")
+	hitDialogH264Help             = tree.ID(hostProtocolUiHits, "dialog-h264-help")
 	hitDialogResolution           = tree.ID(hostProtocolUiHits, "dialog-resolution")
 	hitDialogEffectWallpaper      = tree.ID(hostProtocolUiHits, "dialog-effect-wallpaper")
 	hitDialogEffectFontSmoothing  = tree.ID(hostProtocolUiHits, "dialog-effect-font-smoothing")
@@ -44,6 +48,7 @@ var (
 	hitDialogPortsTrigger         = tree.ID(hostProtocolUiHits, "dialog-ports-trigger")
 	hitDialogBaud                 = tree.ID(hostProtocolUiHits, "dialog-baud")
 	hitDialogAlgorithms           = tree.ID(hostProtocolUiHits, "dialog-algorithms")
+	hitDialogSetEnv               = tree.ID(hostProtocolUiHits, "dialog-set-env")
 	hitDialogLoginCommand         = tree.ID(hostProtocolUiHits, "dialog-login-command")
 	hitDialogLoginCommandPolicy   = tree.ID(hostProtocolUiHits, "dialog-login-command-policy")
 	hitDialogNotes                = tree.ID(hostProtocolUiHits, "dialog-notes")
@@ -58,6 +63,7 @@ var (
 	hitDialogAgentAccess          = tree.ID(hostProtocolUiHits, "dialog-agent-access")
 	hitDialogAgentAccessHelp      = tree.ID(hostProtocolUiHits, "dialog-agent-access-help")
 	hitDialogLoginPassword        = tree.ID(hostProtocolUiHits, "dialog-login-password")
+	hitDialogLoginPrompt          = tree.ID(hostProtocolUiHits, "dialog-login-prompt")
 	hitDialogOTP                  = tree.ID(hostProtocolUiHits, "dialog-otp")
 	hitDialogOTPRemove            = tree.ID(hostProtocolUiHits, "dialog-otp-remove")
 	hitDialogOTPScan              = tree.ID(hostProtocolUiHits, "dialog-otp-scan")
@@ -74,7 +80,8 @@ const maxListedPorts = 12
 type hostConnectionType uint8
 
 const (
-	connectionSSH hostConnectionType = iota
+	connectionAll hostConnectionType = iota // unfiltered host search
+	connectionSSH
 	connectionMosh
 	connectionET
 	connectionTelnet
@@ -152,6 +159,8 @@ var (
 // shows it.
 func (state *State) hostConnectionChoiceLabel(kind hostConnectionType) string {
 	switch kind {
+	case connectionAll:
+		return state.messages.SessionLogs.ProtocolAll
 	case connectionMosh:
 		return state.messages.Tools.ProtocolMosh
 	case connectionET:
@@ -625,6 +634,10 @@ func (state *State) clickHostProtocol(id gfx.ID) bool {
 		}
 	case id == hitDialogLegacyTLS:
 		editor.legacyTLS = !editor.legacyTLS
+	case id == hitDialogRawNTLM:
+		editor.rawNTLM = !editor.rawNTLM
+	case id == hitDialogH264:
+		editor.noH264 = !editor.noH264
 	case state.clickDesktopQuality(id):
 		// An RDP effect switch flipped its own setting.
 	case id == hitDialogWSLUseUser:
@@ -633,6 +646,7 @@ func (state *State) clickHostProtocol(id gfx.ID) bool {
 		editor.wslNoGUI = !editor.wslNoGUI
 	case id == hitDialogAdvanced:
 		editor.advancedOpen = !editor.advancedOpen
+	case state.clickHostAlgorithmPicker(id):
 	case id == hitDialogForwardX11:
 		editor.forwardX11 = !editor.forwardX11
 	case id == hitDialogAgentForward:
@@ -805,11 +819,17 @@ func (state *State) sshAdvancedRowsHeight() float32 {
 	if state.editor.algoMode == algoCustom {
 		rows++
 	}
-	if !state.editor.bootTerminal() {
-		rows++
-	}
 	height := rows*hostFormRowHeight + loginCommandAreaHeight + hostFormRowHeight + otpFieldHeight + otpButtonsRow + state.sshSwitchRowsHeight()
+	if state.editor.algoMode == algoCustom {
+		height += state.editor.form.algoPicker.height()
+	}
+	if !state.editor.bootTerminal() {
+		height += hostFormRowHeight + loginCommandAreaHeight // Backspace and SetEnv
+	}
 	if state.editor.loginPasswordShown() {
+		height += hostFormRowHeight
+	}
+	if state.editor.loginPromptShown() {
 		height += hostFormRowHeight
 	}
 	return height
@@ -906,13 +926,13 @@ const (
 
 // hostVNCRowsBody is where the desktop switches' body put each checkbox row.
 type hostVNCRowsBody struct {
-	standardSecurityHelp, tlsOnlyHelp, legacyTLSHelp ui.Box
+	standardSecurityHelp, tlsOnlyHelp, legacyTLSHelp, rawNTLMHelp, h264Help ui.Box
 }
 
 // hostAlgoRowsBody is where the SSH algorithm rows put each control.
 type hostAlgoRowsBody struct {
-	algo, custom, login, loginPolicy, loginPassword, backspace, otp, scan, paste, remove ui.Box
-	identitiesOnlyHelp, agentHelp                                                        ui.Box
+	algo, custom, login, loginPrompt, loginPolicy, loginPassword, backspace, otp, scan, paste, remove ui.Box
+	identitiesOnlyHelp, agentHelp                                                                     ui.Box
 }
 
 // paintAlgorithmRows draws the SSH algorithm choice and, for a custom one, the
@@ -921,6 +941,11 @@ type hostAlgoRowsBody struct {
 func (state *State) paintAlgorithmRows(canvas *gfx.Canvas) {
 	m, editor := state.messages.Tools, &state.editor
 	b := &editor.form.algoBody
+	if editor.form.algoLayout == algoCustom {
+		for i, header := range editor.form.algoPicker.headers {
+			state.rememberHostControl(hitAlgorithmGroup.At(i), header.Rect())
+		}
+	}
 	state.rememberHostControl(hitDialogOTPScan, b.scan.Rect())
 	state.rememberHostControl(hitDialogOTPPaste, b.paste.Rect())
 	if editor.otpSaved {
@@ -948,9 +973,14 @@ func (state *State) declareHostAlgoRows(c ui.C) {
 		if customMode {
 			b.custom = ui.Slot(c).Height(rowHeight)
 			state.declareHostTextField(c, b.custom, &form.fieldAlgoCustom, hitDialogAlgorithms, &editor.algorithms, m.AlgoCustomField, m.AlgoCustomPlaceholder, false, rowHeight)
+			state.declareHostAlgorithmPicker(c)
 		}
 		b.login = ui.Slot(c).Height(loginCommandAreaHeight)
 		state.declareHostTextAreaField(c, b.login, &form.fieldLoginCommand, hitDialogLoginCommand, &editor.loginCommand, m.LoginCommandField, m.LoginCommandPlaceholder, loginCommandAreaHeight)
+		if form.loginPromptLayout {
+			b.loginPrompt = ui.Slot(c).Height(rowHeight)
+			state.declareHostTextField(c, b.loginPrompt, &form.fieldLoginPrompt, hitDialogLoginPrompt, &editor.loginPrompt, m.LoginPromptField, m.LoginPromptPlaceholder, false, rowHeight)
+		}
 		b.loginPolicy = hostFormChoice(c, m.LoginCommandPolicyField, rowHeight, &editor.loginFailurePolicy, hostLoginPolicyChoices[:], state.hostLoginPolicyChoiceLabel)
 		if b.loginPolicy.Changed() {
 			state.dialogError = ""
@@ -989,6 +1019,8 @@ func (state *State) declareHostAlgoRows(c ui.C) {
 		}
 		heading(m.AdvancedSession)
 		if !editor.bootTerminal() {
+			slot := ui.Slot(c).Height(loginCommandAreaHeight)
+			state.declareHostTextAreaField(c, slot, &form.fieldSetEnv, hitDialogSetEnv, &editor.setEnv, m.SetEnvField, m.SetEnvPlaceholder, loginCommandAreaHeight)
 			b.backspace = hostFormChoice(c, m.FieldBackspace, rowHeight, &editor.backspace, hostBackspaceChoices[:], state.hostBackspaceChoiceLabel)
 			if b.backspace.Changed() {
 				state.dialogError = ""
@@ -1022,9 +1054,9 @@ func (state *State) declareHostAlgoRows(c ui.C) {
 const vncRowsHeight = 4 + 20 + (12 + 20) + (12 + 20) + 16
 
 // rdpSwitchCount is the switches only an RDP host has: the console session,
-// remote audio, microphone, all monitors, TLS without NLA, legacy TLS and
-// Standard RDP Security.
-const rdpSwitchCount = 7
+// remote audio, H.264, microphone, all monitors, TLS without NLA, legacy TLS, raw
+// NTLM tokens and Standard RDP Security.
+const rdpSwitchCount = 9
 
 const rdpRowsHeight = vncRowsHeight + rdpSwitchCount*(12+20)
 
@@ -1039,8 +1071,9 @@ func (state *State) desktopRowsHeight() float32 {
 // paintVNCRows paints the switches of a VNC or RDP host in the slots the host
 // form's page laid out: connecting through SSH, sharing the clipboard, showing
 // the picture without the bars around it and, for RDP, asking Windows for its
-// console (administrative) session, playing remote sound, choosing Standard
-// RDP Security and allowing the legacy TLS suites. A host whose route carries
+// console (administrative) session, playing remote sound, starting CredSSP
+// with raw NTLM tokens, choosing Standard RDP Security and allowing the legacy
+// TLS suites. A host whose route carries
 // the connection cannot also use the same-machine tunnel, so that switch is
 // dimmed and inert.
 func (state *State) paintVNCRows(canvas *gfx.Canvas) {
@@ -1052,6 +1085,8 @@ func (state *State) paintVNCRows(canvas *gfx.Canvas) {
 	if editor.form.layoutProtocol == protocolRDP {
 		// After the checkbox, whose words reach to the end of the row, so that
 		// this is the hit on top where the two meet.
+		state.paintHelpIcon(canvas, hitDialogH264Help, m.H264Note, b.h264Help.Rect())
+		state.paintHelpIcon(canvas, hitDialogRawNTLMHelp, m.RawNTLMNote, b.rawNTLMHelp.Rect())
 		state.paintHelpIcon(canvas, hitDialogLegacyTLSHelp, m.LegacyTLSNote, b.legacyTLSHelp.Rect())
 		state.paintHelpIcon(canvas, hitDialogTLSOnlyHelp, m.TLSOnlyNote, b.tlsOnlyHelp.Rect())
 		state.paintHelpIcon(canvas, hitDialogStandardSecurityHelp, m.StandardSecurityNote, b.standardSecurityHelp.Rect())
@@ -1082,9 +1117,11 @@ func (state *State) declareHostVNCRows(c ui.C) {
 		if editor.protocol == protocolRDP {
 			state.declareDialogCheck(c, hitDialogConsole, m.ConsoleSession, editor.console, 12, 0)
 			state.declareDialogCheck(c, hitDialogRemoteAudio, m.RemoteAudio, !editor.noAudio, 12, 0)
+			_, b.h264Help = state.declareDialogCheckHelp(c, hitDialogH264, m.H264, !editor.noH264, 12, 0)
 			state.declareDialogCheck(c, hitDialogMicrophone, m.Microphone, editor.microphone, 12, 0)
 			state.declareDialogCheck(c, hitDialogAllMonitors, m.AllMonitors, editor.allMonitors, 12, 0)
 			_, b.tlsOnlyHelp = state.declareDialogCheckHelp(c, hitDialogTLSOnly, m.TLSOnly, editor.tlsOnly, 12, 0)
+			_, b.rawNTLMHelp = state.declareDialogCheckHelp(c, hitDialogRawNTLM, m.RawNTLM, editor.rawNTLM, 12, 0)
 			_, b.legacyTLSHelp = state.declareDialogCheckHelp(c, hitDialogLegacyTLS, m.LegacyTLS, editor.legacyTLS, 12, 0)
 			_, b.standardSecurityHelp = state.declareDialogCheckHelp(c, hitDialogStandardSecurity, m.StandardSecurity, editor.standardSecurity, 12, 0)
 		}

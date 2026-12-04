@@ -368,7 +368,7 @@ func (state *State) declareCommandPaletteRow(c ui.C, entry commandPaletteEntry, 
 			}
 		}
 		// The pencil opens the settings for this row (saved host or local shortcut).
-		if edit := connectPickEdit(entry.target); !edit.IsZero() {
+		if edit := connectPickEdit(entry.target); palette.connect && !edit.IsZero() {
 			label := state.messages.EditHost
 			if edit.Scope() == hitConnectShortcutEdit {
 				label = state.messages.LocalShortcuts.Edit

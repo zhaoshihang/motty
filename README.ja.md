@@ -117,10 +117,8 @@ Windows のビルドは、証明書が設定されている場合に署名され
 パッケージマネージャーを使う場合：
 
 ```sh
-brew install --cask t8y2/tap/motty
+brew install --cask motty
 ```
-
-Homebrew から先に tap を信頼するよう求められた場合は、一度だけ `brew trust t8y2/tap` を実行してください。
 
 ```powershell
 scoop bucket add t8y2 https://github.com/t8y2/scoop-bucket
@@ -163,6 +161,9 @@ PowerShell に `wsl` と入力するのではなく、ここでディストリ�
 `motty --local-shell=powershell --dir "プロジェクト A"` のようにシェルも指定できます。
 フォルダーを省略した場合やフォルダーが存在しない場合は、通常の開始フォルダーを使います。
 通常の権限で Motty がすでに起動している場合は、新しいウィンドウで開きます。
+`motty --reuse-window --dir "プロジェクト A"` のように `--reuse-window` を付けると、
+最後に開いた Motty ウィンドウに新しいタブを追加し、そのウィンドウを前面に表示します。
+Motty が起動していない場合は通常どおりウィンドウを開きます。
 
 | 操作 | macOS | Windows / Linux |
 | --- | --- | --- |

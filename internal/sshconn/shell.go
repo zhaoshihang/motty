@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -34,6 +35,8 @@ type ShellConfig struct {
 	// window size's own pixel fields. Zero means the terminal has not measured
 	// its font: the server is then told no pixel size rather than a guess.
 	PixelWidth, PixelHeight int
+	// SetEnv holds the literal environment assignments requested for this host.
+	SetEnv map[string]string
 	// Term is the TERM value. Empty means xterm-256color.
 	Term string
 	// Command starts in this PTY instead of the remote login shell when nonempty.
@@ -97,6 +100,8 @@ type Shell struct {
 
 	output outputBuffer
 	input  inputQueue
+	// watch, while set, receives output wakes instead of notify.
+	watch atomic.Pointer[func()]
 
 	mu      sync.Mutex
 	exitErr error
@@ -162,14 +167,28 @@ func (conn *Conn) OpenShell(config ShellConfig) (*Shell, error) {
 	// through the terminal, such as a multiplexer forwarding a notification,
 	// has to tell one terminal from another.
 	if !conn.config.interactiveOnly() && standardImplementation(conn.Status().ServerVersion) {
-		if !config.SkipUTF8Locale {
-			_ = session.Setenv("LANG", utf8Locale())
+		setDefault := func(name, value string) {
+			if _, configured := config.SetEnv[name]; !configured {
+				_ = session.Setenv(name, value)
+			}
 		}
-		_ = session.Setenv("COLORTERM", "truecolor")
-		_ = session.Setenv("TERM_PROGRAM", buildinfo.TerminalProgram)
-		_ = session.Setenv("TERM_PROGRAM_VERSION", buildinfo.Version)
+		if !config.SkipUTF8Locale {
+			setDefault("LANG", utf8Locale())
+		}
+		setDefault("COLORTERM", "truecolor")
+		setDefault("TERM_PROGRAM", buildinfo.TerminalProgram)
+		setDefault("TERM_PROGRAM_VERSION", buildinfo.Version)
 	}
-	term := config.Term
+	// Explicit assignments also apply to gateways. A server may decline an
+	// individual name through AcceptEnv and still offer a usable shell.
+	for name, value := range config.SetEnv {
+		_ = session.Setenv(name, value)
+	}
+	// OpenSSH sets TERM from the PTY request, even when it accepts an env request.
+	term := config.SetEnv["TERM"]
+	if term == "" {
+		term = config.Term
+	}
 	if term == "" {
 		term = "xterm-256color"
 	}
@@ -258,8 +277,35 @@ func utf8Locale() string {
 }
 
 func (shell *Shell) wake() {
+	if watch := shell.watch.Load(); watch != nil && *watch != nil {
+		(*watch)()
+		return
+	}
 	if shell.notify != nil {
 		shell.notify()
+	}
+}
+
+// WatchOutput hands output wakes to fn until it is called with nil. fn may run
+// on the reader goroutine and must not block. Bytes already waiting are
+// reported before it returns.
+func (shell *Shell) WatchOutput(fn func()) {
+	if fn == nil {
+		shell.watch.Store(nil)
+		if shell.Pending() > 0 && shell.notify != nil {
+			shell.notify()
+		}
+		return
+	}
+	shell.watch.Store(&fn)
+	if shell.Pending() > 0 {
+		fn()
+		return
+	}
+	select {
+	case <-shell.done:
+		fn()
+	default:
 	}
 }
 

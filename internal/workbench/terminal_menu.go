@@ -382,7 +382,7 @@ func (state *State) declareTerminalMenu(c ui.C) {
 	if state.sessionSupportsEncoding(session) {
 		rows.addSubmenu(components.ContextMenuItem{
 			Label: state.encodingToolHint(session),
-			Icon:  icon(iconGlobe),
+			Icon:  icon(iconTerminalEncoding),
 		}, func(sub *ui.MenuItems) {
 			state.declareEncodingSubmenu(c, sub, session)
 		})
@@ -490,7 +490,7 @@ func (state *State) chooseTerminalMenu(id gfx.ID) {
 	case hitTerminalMenuPasteSelection:
 		state.pasteSelectionIntoTerminal(session)
 	case hitTerminalMenuSelectAll:
-		session.term.selectAll()
+		state.selectAllTerminal(session)
 	case hitTerminalMenuClearScreen:
 		session.term.clearScreen(state.messages)
 	case hitTerminalMenuClear:

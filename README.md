@@ -121,10 +121,8 @@ not signed. AUR and `.AppImage` are not available yet.
 Through a package manager:
 
 ```sh
-brew install --cask t8y2/tap/motty
+brew install --cask motty
 ```
-
-If Homebrew asks you to trust the tap first, run `brew trust t8y2/tap` once.
 
 ```powershell
 scoop bucket add t8y2 https://github.com/t8y2/scoop-bucket
@@ -184,7 +182,10 @@ terminal in that folder. Relative paths start in the caller's working directory.
 Use `motty --local-shell=powershell --dir "my project"` to pick a shell.
 If the directory is omitted or no longer exists, Motty uses the usual starting
 folder. If a regular Motty instance is already running, it opens the terminal
-in a new window.
+in a new window. Add `--reuse-window` to open a tab in the most recently
+opened Motty window and bring it forward, for example
+`motty --reuse-window --dir "my project"`. With no running copy, this opens
+the first window as usual.
 
 On Windows 11, right-click a folder or the background inside it and choose
 **Open Motty Dev shell here** directly from the main menu. Explorer determines

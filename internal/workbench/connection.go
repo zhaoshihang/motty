@@ -181,6 +181,8 @@ type DragPreview interface {
 type Options struct {
 	// TerminalTransparency enables per-pixel desktop compositing for the main window.
 	TerminalTransparency bool
+	// D3D11Renderer reports whether the host uses Viva's Windows renderer.
+	D3D11Renderer bool
 	// DevelopmentSource offers a one-way import into an unused development
 	// profile. Nil disables discovery, including for explicit test profiles.
 	DevelopmentSource *DevelopmentSource
@@ -219,6 +221,7 @@ type Options struct {
 	// InitialLocalTerminal asks this window to open a local shell after unlock.
 	InitialLocalTerminal *LocalTerminalLaunch
 	// NewLocalTerminalWindow opens a separate window for a command-line request.
+	// A nil callback disables all forwarded local shells, including tab reuse.
 	NewLocalTerminalWindow func(LocalTerminalLaunch) error
 	// OpenContentWindow is Viva's reusable native content-window factory.
 	OpenContentWindow func(app.Config, *gfx.Canvas) (*app.ContentWindow, error)
@@ -624,6 +627,7 @@ const (
 	modalSnippetGroupDelete
 	modalSnippetVariables
 	modalImportSessions
+	modalImportAgent
 	modalFontPicker
 	modalOutboundProxy
 	modalForm
@@ -807,7 +811,7 @@ func (state *State) startConnectionMode(session *Session, host Host, automatic b
 	// so the probes wait for it and the server's login message reaches the
 	// terminal (ADR 0025).
 	config.PrimaryShell = true
-	if valid && state.shareConnections == shareConnectionsOn && !avoidShare {
+	if valid && state.shareConnections == shareConnectionsOn && !avoidShare && session.splitFrom != 0 {
 		if shared, lender := state.shareFrom(session, host); shared != nil {
 			session.conn, session.shared, session.sharedFrom = shared, true, lender.ID
 			state.finishStartingConnection(session, automatic)
@@ -879,18 +883,22 @@ func (state *State) connectionEnv(notify func()) connectEnv {
 	return env
 }
 
-// shareFrom opens a tab on the connection another tab of this window already
-// has to the same host through the same jumps, so a split or a second tab
-// needs no new handshake and no new password. It returns nil when there is no
-// such connection, or when the server will not lend it.
+// shareFrom opens a session on the connection the pane a split repeats already
+// has to the same host through the same jumps, so the split needs no new
+// handshake, no new host-key check and no new password. It returns nil when
+// there is no such connection, or when the server will not lend it.
 //
-// Only a tab of the same saved host lends its connection, as a saved host owns
-// its tabs (see openHostSession). Two saved hosts at one account are two
-// destinations the user chose to keep apart: a bastion menu, for one, binds
-// every channel of a transport to the asset picked on it, so a borrowed
-// connection would skip the menu and land on another host's asset.
+// A split is the only session that borrows a terminal transport: it repeats the
+// shell beside it, so the pane it split from is the one that lends. Every other
+// session dials its own, even for the same saved host. A bastion binds every
+// channel of a transport to the asset the user picked on it, so a new tab that
+// borrowed another tab's transport would skip the menu and land on that tab's
+// asset. Two saved hosts at one account are two destinations the user chose to
+// keep apart, which is the same rule seen from the lender's side (#1305,
+// #2164). A file window and a monitor source have no splitFrom and follow the
+// host's live transport instead.
 //
-// The two tabs must also have dialed the same authentication policy. A
+// The two sessions must also have dialed the same authentication policy. A
 // transport opened with a key is not a password login: lending it to a host
 // whose policy is a password would log that host in with a method it is not
 // configured for, and get past a server that refuses that method. The same
@@ -902,6 +910,10 @@ func (state *State) shareFrom(session *Session, host Host) (Connection, *Session
 	address := state.sessionAddress(host)
 	for index := range state.sessions {
 		other := &state.sessions[index]
+		// A split borrows only the transport of the pane it repeats.
+		if session.splitFrom != 0 && other.ID != session.splitFrom {
+			continue
+		}
 		// The saved host may have been edited since this transport was opened.
 		// Compare its dialed account/address, not the next connection's settings.
 		if other.ID == session.ID || other.conn == nil || other.host.CatalogID != host.CatalogID || other.Address != address ||
@@ -936,6 +948,7 @@ func (state *State) finishStartingConnection(session *Session, automatic bool) {
 	session.stage, session.since, session.finished = stageConnect, state.now(), 0
 	session.showLog, session.serverVersion, session.method = false, "", ""
 	session.err, session.shellFailed, session.keptAfterShell = nil, false, false
+	session.agentErr = nil
 	session.hostKey = sshconn.HostKeyInfo{}
 	if automatic {
 		state.recordConnectionEvent(session, connectionEventReconnectStarted, "")
@@ -951,6 +964,7 @@ func (state *State) finishStartingConnection(session *Session, automatic bool) {
 		state.closeCompletionList()
 		t := session.term
 		t.shell, t.ended, t.live, t.inputSent, t.told = nil, false, false, false, toldNothing
+		t.endedClean = false
 		t.noShellTold = false
 		t.resetFolderSync()
 		t.rx = t.rx[:0]
@@ -1020,6 +1034,7 @@ func (state *State) Wake() {
 	state.pollHostKeyDeployment()
 	state.probeLatency()
 	findNow := state.now()
+	var endedTabs []uint32
 	for index := range state.sessions {
 		session := &state.sessions[index]
 		if session.conn != nil {
@@ -1031,6 +1046,7 @@ func (state *State) Wake() {
 		state.pumpRemoteStats(session)
 		state.pumpDesktop(session)
 		state.pump(session)
+		state.checkPendingExec(session.term)
 		state.pumpCompletionPath(session)
 		state.advanceInjection(session, findNow)
 		state.advancePasteQueue(session, findNow)
@@ -1051,6 +1067,14 @@ func (state *State) Wake() {
 			session.term.find.refreshIfChanged(session.term.screen, state.messages, findNow)
 			state.stepSelectionScroll(session.term, findNow)
 		}
+		// Collected rather than closed here: closing deletes the session this
+		// loop is walking.
+		if state.shouldCloseEndedSession(session) {
+			endedTabs = append(endedTabs, session.ID)
+		}
+	}
+	for _, id := range endedTabs {
+		state.closeEndedSession(id)
 	}
 	state.refreshOutputAlerts(nil)
 	state.pumpForwardTunnels()
@@ -1136,7 +1160,7 @@ func (state *State) apply(session *Session, status sshconn.Status) {
 	}
 
 	if status.Err != nil && !session.disconnected {
-		session.err = status.Err
+		session.err, session.agentErr = status.Err, status.AgentErr
 		if errors.Is(status.Err, sshconn.ErrHostKeyChanged) && status.EndpointRole != sshconn.EndpointProxyJump {
 			session.stage = stageHostKey // refused while the key was being checked
 		}
@@ -1250,6 +1274,12 @@ func (state *State) closeDisconnectedShell(session *Session) {
 	terminal := session.term
 	if terminal == nil || terminal.shell == nil {
 		return
+	}
+	// The transfer goroutine owns these bytes until it stops. Waiting here keeps
+	// a binary file off the screen; drawing it would ring the bell for every 0x07.
+	if session.transfer.loop != nil {
+		session.transfer.loop.stop()
+		session.transfer.ownsRead = false
 	}
 	pending := terminal.shell.Drain(terminal.rx[:0])
 	terminal.rx = terminal.rx[:0]
@@ -1460,6 +1490,13 @@ func (state *State) tellFailure(session *Session, status sshconn.Status) {
 	case errors.Is(status.Err, sshconn.ErrTooManyAuthAttempts):
 		t.say(sgrFail, m.ConnTooManyAuthAttempts)
 	case errors.Is(status.Err, sshconn.ErrAuthFailed):
+		if status.AgentErr != nil {
+			// The login offered the server nothing it could accept because
+			// the agent never supplied a key: saying the server refused the
+			// credentials would blame it for a key it never saw.
+			t.say(sgrFail, m.ConnAgentNoKey)
+			break
+		}
 		t.say(sgrFail, m.ConnAuthFailed)
 	default:
 		t.say(sgrFail, fmt.Sprintf(m.ConnFailedFmt, status.Err))
