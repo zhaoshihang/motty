@@ -139,7 +139,7 @@ func (state *State) editLocalShortcut(originalName string) {
 	}
 	form := state.openForm(dialog, formField{label: m.ColumnName},
 		formField{label: m.LocalShortcuts.Directory, browseDirectory: m.Tools.TransferChooseFolder},
-		formField{label: m.LocalShortcuts.Shell, control: func(c ui.C, id gfx.ID) {
+		formField{label: m.LocalShortcuts.Shell, control: func(id gfx.ID) {
 			state.adoptWSLDistros()
 			var paths []string
 			for _, choice := range state.localShellMenu.choices {
@@ -147,7 +147,7 @@ func (state *State) editLocalShortcut(originalName string) {
 					paths = append(paths, choice.Path)
 				}
 			}
-			ui.Select(c, &program, paths, state.localShortcutShellLabel, ui.WithID(id)).Label(m.LocalShortcuts.Shell).
+			ui.Select(&program, paths, state.localShortcutShellLabel, ui.WithID(id)).Label(m.LocalShortcuts.Shell).
 				Placeholder(state.localShortcutShellLabel(program)).FillWidth().Disabled(len(paths) == 0)
 		}},
 	)

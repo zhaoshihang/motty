@@ -73,12 +73,15 @@ func (editor *hostEditor) loginPasswordShown() bool {
 	if editor.loginPasswordSaved {
 		return true
 	}
-	for _, line := range parseLoginCommands(editor.loginCommand.String()) {
+	asks := false
+	forEachLoginCommand(editor.loginCommand.String(), func(line string) bool {
 		if asksLoginPassword(line) {
-			return true
+			asks = true
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return asks
 }
 
 // loginPasswordPrompt is the prompt the login command password answers.
@@ -151,6 +154,9 @@ func (state *State) answerLoginPassword(session *Session, line string) bool {
 	t.loginPassword = loginPasswordWatch{}
 	if sent {
 		t.login.notePasswordSent()
+		if t.injection.subshell.pending {
+			t.injection.subshell.outputSeen = false
+		}
 		state.status = fmt.Sprintf(state.messages.Autofill.StatusFiredFmt, state.messages.Tools.LoginPasswordField)
 	}
 	return true

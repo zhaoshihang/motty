@@ -3,7 +3,6 @@ package workbench
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,11 +11,11 @@ import (
 
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/keymap"
 	"github.com/vivaui/viva/ui"
 	"motty/internal/cmdhistory"
 	"motty/internal/completion"
 	"motty/internal/i18n"
-	"motty/internal/netclient"
 	"motty/internal/pathcomp"
 )
 
@@ -35,11 +34,9 @@ import (
 var completionHits = tree.Feature("command-completion")
 
 var (
-	hitCompletionOpen              = tree.ID(completionHits, "completion-open")
-	hitCompletionDismiss           = tree.ID(completionHits, "completion-dismiss")
-	hitCompletionList              = tree.Sub(completionHits, tree.Name("completion-list"))
-	hitCompletionUpdate            = tree.ID(completionHits, "completion-update")
-	hitCompletionUpdateDirectRetry = tree.ID(completionHits, "completion-update-direct-retry")
+	hitCompletionOpen    = tree.ID(completionHits, "completion-open")
+	hitCompletionDismiss = tree.ID(completionHits, "completion-dismiss")
+	hitCompletionList    = tree.Sub(completionHits, tree.Name("completion-list"))
 
 	hitSettingsCompletionOff  = tree.ID(settingsHits, "settings-completion-off")
 	hitSettingsCompletionList = tree.ID(settingsHits, "settings-completion-list")
@@ -142,36 +139,15 @@ const (
 	completionTextStart = completionIconInset + completionIconSize + completionIconGap
 )
 
-// completionUI is the catalog, its loads, and the open list.
+// completionUI is the catalog, its load, and the open list.
 type completionUI struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	workers        sync.WaitGroup
 	catalog        *completion.Catalog
 	catalogErr     error
-	catalogNote    error
-	store          *completion.CatalogStore
 	catalogLoading bool
 	catalogReady   chan completionCatalogLoad
-	// catalogGeneration belongs to the per-directory store; another window
-	// can notice an install without reading files.
-	catalogGeneration uint64
-
-	// updating is a user-requested download. Its result arrives through
-	// updateReady; checked is when the feed was last asked.
-	updating bool
-	// updatePending is a check asked for before the catalog it is compared
-	// against had loaded; it starts when the load finishes.
-	updatePending bool
-	updateErr     error
-	proxyFailed   bool
-	// updateStats belongs to the catalog this window holds; it is adopted
-	// together with the catalog from the shared store, so every window shows
-	// the counters of the same generation.
-	updateStats  completion.ImportStats
-	checked      time.Time
-	updateReady  chan completionUpdateResult
-	cancelUpdate context.CancelFunc
 
 	// History reads fill history.ghost, the single cache used by both modes.
 	// The catalog never waits for these background requests.
@@ -229,16 +205,8 @@ type completionDismiss struct {
 }
 
 type completionCatalogLoad struct {
-	err  error
-	note error
-}
-
-type completionUpdateResult struct {
-	err error
-	// installed is the store's own answer to "was a new snapshot written".
-	// The catalog generation cannot answer it here: a Wake may have adopted
-	// the published catalog before the result was handled.
-	installed bool
+	catalog *completion.Catalog
+	err     error
 }
 
 type completionHistoryLoad struct {
@@ -273,7 +241,6 @@ type completionPopup struct {
 	// between paints so its scope and presence stay stable. body/draw are
 	// stored so an open list allocates no closures.
 	open        bool
-	c           ui.C
 	body        func()
 	draw        func(*ui.DrawContext)
 	slotHeight  float32
@@ -292,31 +259,37 @@ type completionCycle struct {
 	line   string
 }
 
-// completionCycleLine is what typing one row leaves on the prompt. A row that
-// names a label rather than continuing the line replaces it whole.
+// completionCycleLine is what typing one row leaves on the prompt. A send row
+// holds a command that cannot be typed as one line, so a Tab preview keeps the
+// line the user typed rather than putting a line break there; Enter accepts the
+// row and pastes the command. A row that names a label replaces it whole.
 func completionCycleLine(base string, candidate completion.Candidate) string {
+	if candidate.SnippetSend {
+		return base
+	}
 	if candidate.ReplaceLine {
 		return candidate.Insert
 	}
 	return base + candidate.Insert
 }
 
-// completionTypableRow reports whether a row puts text on the line. A send row
-// opens the quick command's send flow instead, so a Tab cycle steps over it.
-func completionTypableRow(candidate completion.Candidate) bool {
-	return candidate.Insert != ""
+// completionCycleRow reports whether a row can be stepped onto with Tab: either
+// it puts text on the line, or it is a quick-command send row that keeps the
+// typed line and pastes the command on Enter.
+func completionCycleRow(candidate completion.Candidate) bool {
+	return candidate.Insert != "" || candidate.SnippetSend
 }
 
-// completionTypableRowNear finds the first typable row at or after index in the
+// completionCycleRowNear finds the first cyclable row at or after index in the
 // direction step, wrapping once. ok is false when the list has none.
-func completionTypableRowNear(candidates []completion.Candidate, index, step int) (int, bool) {
+func completionCycleRowNear(candidates []completion.Candidate, index, step int) (int, bool) {
 	n := len(candidates)
 	if n == 0 || step == 0 {
 		return 0, false
 	}
 	for moved := 0; moved < n; moved++ {
 		at := ((index+moved*step)%n + n) % n
-		if completionTypableRow(candidates[at]) {
+		if completionCycleRow(candidates[at]) {
 			return at, true
 		}
 	}
@@ -334,55 +307,32 @@ func (state *State) loadCompletionCatalog() {
 	if c.catalog != nil || c.catalogErr != nil || c.catalogLoading {
 		return
 	}
-	if c.store == nil {
-		c.store = state.completionStore()
-	}
 	c.catalogLoading = true
-	ready, store, invalidate := make(chan completionCatalogLoad, 1), c.store, state.options.Invalidate
-	ctx := state.completionContext()
+	ready, invalidate := make(chan completionCatalogLoad, 1), state.options.Invalidate
 	c.workers.Add(1)
 	c.catalogReady = ready
 	go func() {
 		defer c.workers.Done()
-		_, _, note, err := store.LoadContext(ctx)
-		ready <- completionCatalogLoad{note: note, err: err}
+		catalog, err := completion.Builtin()
+		ready <- completionCatalogLoad{catalog: catalog, err: err}
 		if invalidate != nil {
 			invalidate()
 		}
 	}()
 }
 
-func (state *State) completionStore() *completion.CatalogStore {
-	path := completion.CatalogPath(state.options.StatePath)
-	group := state.options.Group
-	if group == nil {
-		return completion.NewCatalogStore(path)
-	}
-	group.mu.Lock()
-	defer group.mu.Unlock()
-	if group.completionStores == nil {
-		group.completionStores = make(map[string]*completion.CatalogStore)
-	}
-	if group.completionStores[path] == nil {
-		group.completionStores[path] = completion.NewCatalogStore(path)
-	}
-	return group.completionStores[path]
-}
-
-// adoptCompletion runs only on the UI thread. Every window reads the same
-// per-directory store; a late load result cannot publish over a newer install.
+// adoptCompletion runs only on the UI thread. The catalog is the snapshot
+// built into this Motty version; it is decoded once and never replaced.
 func (state *State) adoptCompletion() {
 	// With completion off and no manual list nothing needs the catalog, so it
 	// is not decoded. A decoded catalog keeps only its root commands until one
 	// is used.
-	if state.history.suggestOff && !state.completion.manual && !state.completion.updatePending {
-		state.adoptCompletionUpdate()
+	if state.history.suggestOff && !state.completion.manual {
 		state.adoptCompletionHistory()
 		return
 	}
 	state.loadCompletionCatalog()
 	state.adoptCompletionCatalog()
-	state.adoptCompletionUpdate()
 	state.adoptCompletionHistory()
 	// The merged history of every host feeds the inline suggestion's fallback
 	// and the list's tail, so it is requested here beside the host's own: a
@@ -399,62 +349,12 @@ func (state *State) adoptCompletionCatalog() {
 		case load := <-c.catalogReady:
 			c.catalogReady = nil
 			c.catalogLoading = false
-			c.catalogErr, c.catalogNote = load.err, load.note
-			if load.err != nil {
-				c.updatePending = false
+			c.catalog, c.catalogErr = load.catalog, load.err
+			if load.err == nil {
+				state.refreshOpenCompletion()
 			}
 		default:
 		}
-	}
-	if c.store == nil {
-		return
-	}
-	catalog, generation, stats := c.store.Snapshot()
-	if catalog != nil && generation != c.catalogGeneration {
-		c.catalog, c.catalogGeneration, c.updateStats = catalog, generation, stats
-		state.refreshOpenCompletion()
-	}
-	if c.catalog != nil && c.updatePending && !c.updating {
-		c.updatePending = false
-		state.updateCompletions()
-	}
-}
-
-func (state *State) adoptCompletionUpdate() {
-	c := &state.completion
-	if c.updateReady == nil {
-		return
-	}
-	select {
-	case result := <-c.updateReady:
-		c.updateReady = nil
-		c.updating, c.checked = false, time.Now()
-		if c.cancelUpdate != nil {
-			c.cancelUpdate()
-			c.cancelUpdate = nil
-		}
-		c.updateErr = result.err
-		c.proxyFailed = netclient.IsProxyFailure(result.err)
-		state.adoptCompletionCatalog()
-		installed := result.err == nil && result.installed && c.catalog != nil
-		if installed {
-			// The store keeps the counters beside the catalog, so
-			// adoptCompletionCatalog already adopted them for every window.
-			// Compose the one-shot message from that adopted snapshot, not
-			// from the result: another window may have installed a newer
-			// release while this result waited, and the status must not claim
-			// that newer release needed repairs it does not have.
-			c.catalogNote = nil
-			message := state.messages.Completion
-			if c.updateStats.RepairedFiles > 0 || c.updateStats.SkippedSources > 0 {
-				state.status = completionStatusText(fmt.Sprintf(message.UpdatedRepairedFmt, c.catalog.Release, c.updateStats.RepairedFiles, c.updateStats.SkippedSources))
-			} else {
-				state.status = completionStatusText(fmt.Sprintf(message.UpdatedFmt, c.catalog.Release))
-			}
-		} else if result.err == nil && c.catalog != nil {
-			state.status = state.messages.Completion.UpToDate
-		}
-	default:
 	}
 }
 
@@ -559,133 +459,28 @@ func (state *State) forgetCompletionHistory() {
 	state.history.ghost = nil
 }
 
-// updateCompletions only starts once the baseline is available. The shared
-// store serializes download, validation and installation across all windows.
-func (state *State) updateCompletions() {
-	state.updateCompletionsWithClient(nil)
-}
-
-// updateCompletionsDirect retries the catalog update bypassing the desktop
-// proxy settings when the previous attempt failed due to proxy unavailability.
-func (state *State) updateCompletionsDirect() {
-	state.updateCompletionsWithClient(completion.DirectUpdateClient())
-}
-
-func (state *State) updateCompletionsWithClient(client *http.Client) {
-	c := &state.completion
-	if c.updating {
-		return
-	}
-	if completion.CatalogPath(state.options.StatePath) == "" {
-		c.updateErr = fmt.Errorf("%s", state.messages.Completion.NoDataDir)
-		c.proxyFailed = false
-		return
-	}
-	if c.catalog == nil || c.store == nil {
-		c.updatePending = true
-		state.loadCompletionCatalog()
-		return
-	}
-	if client == nil {
-		client = completion.UpdateClient()
-	}
-	ctx, cancel := context.WithCancel(state.completionContext())
-	c.updating, c.updateErr, c.cancelUpdate = true, nil, cancel
-	ready, store := make(chan completionUpdateResult, 1), c.store
-	c.workers.Add(1)
-	c.updateReady = ready
-	peers := []*State{state}
-	if group := state.options.Group; group != nil {
-		group.mu.Lock()
-		peers = append([]*State(nil), group.members...)
-		group.mu.Unlock()
-	}
-	wake := make([]func(), 0, len(peers))
-	for _, peer := range peers {
-		if completion.CatalogPath(peer.options.StatePath) == completion.CatalogPath(state.options.StatePath) && peer.options.Invalidate != nil {
-			wake = append(wake, peer.options.Invalidate)
-		}
-	}
-	go func() {
-		defer c.workers.Done()
-		_, _, _, installed, err := store.Update(ctx, client)
-		ready <- completionUpdateResult{err: err, installed: installed}
-		for _, invalidate := range wake {
-			invalidate()
-		}
-	}()
-}
-
-// completionCatalogStatus is the settings description of the installed catalog:
-// its release, that the last check found it current and when that was, or what
-// the last attempt said. The repository, commit, counts and origin it was built
-// from are the diagnostics report's (diagnosticReport).
-func (state *State) completionCatalogStatus() (string, error) {
-	c := &state.completion
-	m := state.messages.Completion
-	if c.updating {
-		return m.Updating, nil
-	}
-	if c.updateErr != nil {
-		return completionStatusText(fmt.Sprintf(m.CheckFailedFmt, completionStatusText(c.updateErr.Error()))), c.updateErr
-	}
-	if c.catalog == nil {
-		if c.catalogErr != nil {
-			return completionStatusText(fmt.Sprintf(m.CheckFailedFmt, completionStatusText(c.catalogErr.Error()))), c.catalogErr
-		}
-		if state.history.suggestOff && !c.updatePending {
-			return m.CatalogOff, nil
-		}
-		return m.CatalogLoading, nil
-	}
-	status := c.catalog.Release
-	// A check that ended without an error leaves the newest release in place,
-	// whether it installed one or found nothing newer.
-	if !c.checked.IsZero() {
-		status = fmt.Sprintf(m.CheckedFmt, status+" · "+m.CatalogLatest, c.checked.Format("2006-01-02 15:04"))
-	}
-	if warnings := c.catalog.AuditWarnings(); warnings > 0 {
-		status += " · " + fmt.Sprintf(m.AuditWarningsFmt, warnings)
-	}
-	if c.catalogNote != nil {
-		status = fmt.Sprintf(m.CacheFailedFmt, status, completionStatusText(c.catalogNote.Error()))
-	}
-	if c.updateStats.RepairedFiles > 0 || c.updateStats.SkippedSources > 0 {
-		status += " · " + fmt.Sprintf(m.RepairSummaryFmt, c.updateStats.RepairedFiles, c.updateStats.SkippedSources)
-	}
-	if _, known := c.catalog.ImportStats(); !known {
-		status += " · " + m.RecoveryStatsUnknown
-	}
-	return completionStatusText(status), nil
-}
-
 // catalogProvenance is the command catalog as the diagnostics report names it:
-// release, repository at a full commit when the catalog records one, its counts,
-// where it came from and the content audit's findings.
+// release, repository at a full commit when the catalog records one, its counts
+// and the content audit's findings. The catalog ships with this build, so the
+// origin is always the built-in snapshot.
 func (state *State) catalogProvenance() string {
-	c := &state.completion
-	catalog := c.catalog
+	catalog := state.completion.catalog
 	if catalog == nil {
+		if err := state.completion.catalogErr; err != nil {
+			return fmt.Sprintf("unavailable: %v", err)
+		}
 		return "not loaded"
 	}
 	provenance := catalog.Release
-	// A full commit hash is the only provenance worth naming: a cache or a test
-	// catalog with a placeholder commit falls back to the plain version. The
-	// repository is a constant, never catalog data, so a tampered cache cannot
-	// label itself as another project.
 	if validCommit(catalog.Commit) {
 		provenance += " " + completion.RepositoryOwner + "/" + completion.RepositoryName + "@" + catalog.Commit
 	}
 	provenance += fmt.Sprintf(" commands=%d options=%d", catalog.RootCount(), catalog.FlagCount())
-	origin := "downloaded"
-	if builtin, err := completion.Builtin(); err == nil && catalog == builtin {
-		origin = "built-in"
-	}
-	return fmt.Sprintf("%s origin=%s audit=%d", provenance, origin, catalog.AuditWarnings())
+	return fmt.Sprintf("%s origin=built-in audit=%d", provenance, catalog.AuditWarnings())
 }
 
-// refreshOpenCompletion rebuilds a list that was assembled before a newly
-// adopted catalog arrived, so its rows show the data that is now loaded.
+// refreshOpenCompletion rebuilds a list that was assembled before the catalog
+// finished decoding, so its rows show the data that is now loaded.
 func (state *State) refreshOpenCompletion() {
 	if !state.completion.list.active {
 		return
@@ -693,18 +488,6 @@ func (state *State) refreshOpenCompletion() {
 	if session, ok := state.sessionByIDPointer(state.completion.list.sessionID); ok {
 		state.completionRebuild(session)
 	}
-}
-
-// completionStatusRunes bounds every catalog status string that reaches the
-// settings page. A malformed archive can make the YAML parser aggregate
-// megabytes of error text; the row must stay a row.
-const completionStatusRunes = 240
-
-// completionStatusText sanitizes untrusted status and error text before it is
-// stored or painted: invisible characters and line breaks are removed and the
-// result is bounded.
-func completionStatusText(text string) string {
-	return completion.NormalizeText(text, completionStatusRunes)
 }
 
 // validCommit reports whether commit is a full lowercase hexadecimal hash, the
@@ -767,6 +550,9 @@ func (state *State) completionScreenPrompt(session *Session) bool {
 	if t.inputGuard.active || !state.terminalOwnedByShell(session) {
 		return false
 	}
+	if state.completionCycleEchoing(session) {
+		return !cmdhistory.PasswordPrompt(t.screen.RowText(t.screen.Cursor().Y))
+	}
 	line, prompt, ok := t.recorder.LinePromptAllowingSuggestion(cmdhistory.TermScreen{Term: t.screen})
 	if !ok || strings.TrimSpace(line) == "" {
 		return false
@@ -819,7 +605,12 @@ func (state *State) attachCompletion(session *Session) {
 		}
 		// Typing over a row ends the Tab cycle: the echo rebuilds the list for
 		// what the user is typing now.
-		list.cycle = completionCycle{}
+		if list.cycle.active {
+			list.cycle = completionCycle{}
+			if owner, ok := state.sessionByIDPointer(sessionID); ok && owner.term != nil {
+				owner.term.suggestionPending = nil
+			}
+		}
 		// An automatic list follows the line: a typed character filters it and
 		// the echo rebuilds it. Everything an explicit list does, it still does.
 		if list.auto {
@@ -1007,19 +798,25 @@ func (state *State) completionRefresh(session *Session) {
 		state.closeCompletionList()
 		return
 	}
+	if state.completionCycleEchoing(session) {
+		// Readline and zle echo an in-place edit across multiple chunks:
+		// backspaces (\b\x1b[K or \b before erasing) arrive ahead of the
+		// replacement suffix, leaving prefixes of the previous row or trailing
+		// characters after the cursor until the target line lands.
+		return
+	}
 	line, ok := t.recorder.LineAllowingSuggestion(cmdhistory.TermScreen{Term: t.screen})
 	if !ok {
 		state.closeCompletionList()
 		return
 	}
 	if list.cycle.active {
-		// The row the cycle typed is on the line, or still being echoed: the
-		// cycle's rows stay valid. Anything else is the line moving under the
-		// cycle, and the ordinary rebuild below takes the list back.
+		// The row the cycle typed is on the line: if rapid presses moved the
+		// highlight ahead while it echoed, send the one coalesced edit now.
 		if line == list.cycle.line {
-			return
-		}
-		if strings.HasPrefix(list.cycle.line, line) && session.term.suggestionPending != nil {
+			if !state.completion.accepting && !state.completionSyncCycle(session, line) {
+				state.closeCompletionList()
+			}
 			return
 		}
 		list.cycle = completionCycle{}
@@ -1133,7 +930,8 @@ func (state *State) completionCandidates(session *Session, line string) ([]compl
 		if len(candidates) >= completion.MaxCandidates {
 			return
 		}
-		// A send row carries no text to insert: it opens the snippet send flow.
+		// A send row carries no text to insert: it names the quick command
+		// whose own text is pasted onto the prompt.
 		if candidate.Insert == "" && !candidate.SnippetSend {
 			return
 		}
@@ -1232,11 +1030,11 @@ func (state *State) completionCandidates(session *Session, line string) ([]compl
 // continuation, which is the smaller change to the line and never rewrites what
 // the user typed.
 //
-// A command that cannot be entered as one line cannot be typed into the prompt:
-// several lines would run as they are typed, and a template variable has no
-// value yet. Its name row is still offered, but as a send row that opens the
-// snippet flow, where the command is confirmed and sent the way the sidebar
-// sends it.
+// A command that cannot be typed as one line still has a name row: accepting it
+// pastes the command onto the prompt as text, so the code appears and waits for
+// the user's own Enter. A template variable has no value yet, so that row opens
+// the variables dialog; a line break the shell cannot paste safely opens the
+// snippet picker, which is the flow that asks before sending.
 func (state *State) addSnippetCandidates(line string, add func(completion.Candidate)) {
 	if !snippetHintLine(line) {
 		return
@@ -1244,11 +1042,13 @@ func (state *State) addSnippetCandidates(line string, add func(completion.Candid
 	for _, entry := range state.snippets.list {
 		if snippetHintCandidate(line, entry.Command) {
 			add(completion.Candidate{
-				Text:    entry.Command,
-				Insert:  entry.Command[len(line):],
-				Desc:    state.messages.Tools.SnippetsTitle,
-				Kind:    completion.KindCommand,
-				Snippet: true,
+				Text:         entry.Command,
+				Insert:       entry.Command[len(line):],
+				Desc:         state.messages.Tools.SnippetsTitle,
+				Kind:         completion.KindCommand,
+				Snippet:      true,
+				SnippetGroup: entry.Group,
+				SnippetIcon:  entry.Icon.saved(),
 			})
 		}
 	}
@@ -1270,12 +1070,14 @@ func (state *State) addSnippetCandidates(line string, add func(completion.Candid
 			}
 			if snippetTypable(entry.Command) {
 				add(completion.Candidate{
-					Text:        entry.Command,
-					Insert:      entry.Command,
-					Desc:        entry.Name,
-					Kind:        completion.KindCommand,
-					ReplaceLine: true,
-					Snippet:     true,
+					Text:         entry.Command,
+					Insert:       entry.Command,
+					Desc:         entry.Name,
+					Kind:         completion.KindCommand,
+					ReplaceLine:  true,
+					Snippet:      true,
+					SnippetGroup: entry.Group,
+					SnippetIcon:  entry.Icon.saved(),
 				})
 				continue
 			}
@@ -1286,6 +1088,8 @@ func (state *State) addSnippetCandidates(line string, add func(completion.Candid
 				Snippet:      true,
 				SnippetSend:  true,
 				SnippetIndex: index,
+				SnippetGroup: entry.Group,
+				SnippetIcon:  entry.Icon.saved(),
 			})
 		}
 	}
@@ -1324,6 +1128,13 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 		}
 		return gfx.EventResult{}, false
 	}
+	// The accept-suggestion key takes the highlighted row, or the first row when
+	// none is highlighted, so the one "accept completion" key works in the list
+	// mode just as it does for the inline suggestion. The list's own keys keep
+	// their meaning even when one of them is bound as the accept key.
+	if state.acceptListSuggestion(event, session) {
+		return handled, true
+	}
 	if len(list.candidates) == 0 {
 		// A loading row has nothing to choose. Enter still runs the line; the
 		// other keys leave the terminal alone.
@@ -1341,6 +1152,7 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 	switch event.Key {
 	case gfx.KeyEscape:
 		session.term.noteAcceptedKey(event)
+		state.completionFlushPendingCycle(session)
 		state.dismissCompletion(session)
 		return handled, true
 	case gfx.KeyEnter:
@@ -1352,9 +1164,15 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 			return gfx.EventResult{}, false
 		}
 		if list.cycle.active {
-			// Tab has already put a completion on the line: Enter runs it,
-			// like the shell's own completion menu, instead of typing the row
-			// a second time.
+			if list.selected >= 0 && list.selected < len(list.candidates) && list.candidates[list.selected].SnippetSend {
+				session.term.noteAcceptedKey(event)
+				state.acceptCompletionWith(session, true)
+				return handled, true
+			}
+			// Tab has already put a completion on the line (or queued a
+			// coalesced row while an earlier step echoes): flush the highlighted
+			// row and let Enter run it instead of typing it a second time.
+			state.completionFlushCycle(session)
 			state.closeCompletionList()
 			return gfx.EventResult{}, false
 		}
@@ -1395,9 +1213,6 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 			return gfx.EventResult{}, false
 		}
 		session.term.noteAcceptedKey(event)
-		if state.completionCycleEchoing(session) {
-			return handled, true
-		}
 		state.completionMove(-1)
 		if !state.completionFollowSelection(session, -1) {
 			state.closeCompletionList()
@@ -1409,9 +1224,6 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 			return gfx.EventResult{}, false
 		}
 		session.term.noteAcceptedKey(event)
-		if state.completionCycleEchoing(session) {
-			return handled, true
-		}
 		state.completionMove(1)
 		if !state.completionFollowSelection(session, 1) {
 			state.closeCompletionList()
@@ -1420,9 +1232,6 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 		return handled, true
 	case gfx.KeyPageUp:
 		session.term.noteAcceptedKey(event)
-		if state.completionCycleEchoing(session) {
-			return handled, true
-		}
 		state.completionMove(-completionRows)
 		if !state.completionFollowSelection(session, -1) {
 			state.closeCompletionList()
@@ -1431,9 +1240,6 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 		return handled, true
 	case gfx.KeyPageDown:
 		session.term.noteAcceptedKey(event)
-		if state.completionCycleEchoing(session) {
-			return handled, true
-		}
 		state.completionMove(completionRows)
 		if !state.completionFollowSelection(session, 1) {
 			state.closeCompletionList()
@@ -1442,9 +1248,6 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 		return handled, true
 	case gfx.KeyHome:
 		session.term.noteAcceptedKey(event)
-		if state.completionCycleEchoing(session) {
-			return handled, true
-		}
 		list.selected, list.top = 0, 0
 		if !state.completionFollowSelection(session, 1) {
 			state.closeCompletionList()
@@ -1453,9 +1256,6 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 		return handled, true
 	case gfx.KeyEnd:
 		session.term.noteAcceptedKey(event)
-		if state.completionCycleEchoing(session) {
-			return handled, true
-		}
 		list.selected = len(list.candidates) - 1
 		list.clamp()
 		if !state.completionFollowSelection(session, -1) {
@@ -1465,6 +1265,43 @@ func (state *State) completionKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 		return handled, true
 	}
 	return gfx.EventResult{}, false
+}
+
+// acceptListSuggestion takes the highlighted candidate when the user presses the
+// accept-suggestion key (Right by default), or the list's first candidate when
+// none is highlighted, so the one "accept completion" key works in the list
+// mode as it does for the inline suggestion. A candidate that is not on the
+// first row is taken after the arrows or Tab have moved the selection to it.
+// The keys the list itself defines — Enter, Tab, the arrows, PageUp/PageDown,
+// Home/End and Escape — keep their meaning even when the user binds one of them
+// as the accept key, because those are the list's own controls.
+func (state *State) acceptListSuggestion(event gfx.KeyEvent, session *Session) bool {
+	if event.Release || event.Repeat {
+		return false
+	}
+	accept := state.shortcuts.chords.Chord(shortcutAcceptSuggestion)
+	if !accept.Valid() {
+		return false
+	}
+	chord, ok := keymap.FromEvent(event)
+	if !ok || chord != accept {
+		return false
+	}
+	switch event.Key {
+	case gfx.KeyEnter, gfx.KeyTab, gfx.KeyUp, gfx.KeyDown,
+		gfx.KeyPageUp, gfx.KeyPageDown, gfx.KeyHome, gfx.KeyEnd, gfx.KeyEscape:
+		return false
+	}
+	list := &state.completion.list
+	if len(list.candidates) == 0 {
+		return false
+	}
+	if list.selected < 0 || list.selected >= len(list.candidates) {
+		list.selected = 0
+	}
+	session.term.noteAcceptedKey(event)
+	state.acceptCompletion(session)
+	return true
 }
 
 func (list *completionPopup) clamp() {
@@ -1514,11 +1351,16 @@ func (state *State) completionMove(delta int) {
 	list.clamp()
 }
 
-// completionCycleEchoing reports whether the row a Tab step typed is still
-// echoing. A key must not move past a row the prompt has not shown yet.
+// completionCycleEchoing reports whether session owns an active Tab cycle whose
+// last edit is still echoing from the shell.
 func (state *State) completionCycleEchoing(session *Session) bool {
+	if session == nil || session.term == nil {
+		return false
+	}
 	list := &state.completion.list
-	return list.cycle.active && session.term.suggestionPending != nil
+	t := session.term
+	return list.active && list.cycle.active && list.sessionID == session.ID && list.owner == t &&
+		t.suggestionPending != nil && t.folderToken == list.token && t.inputGuard.epoch == list.epoch
 }
 
 // completionStep types the next row of the open list on the prompt line, one
@@ -1526,20 +1368,40 @@ func (state *State) completionCycleEchoing(session *Session) bool {
 // list keeps the rows it was built with, because the prompt line no longer
 // matches the word those rows answer.
 //
+// When an earlier cycle step is still echoing over a remote link, rapid Tab
+// presses advance the highlighted candidate immediately and coalesce the wire
+// edit until the echo lands (or Enter/typing flushes it).
+//
 // It reports whether the key stayed with the list. false means the session can
 // no longer prove this line; the caller closes the list and lets Tab reach the
 // shell, which is what Tab meant before the list opened.
 func (state *State) completionStep(session *Session, delta int) bool {
+	if session == nil || session.term == nil {
+		return false
+	}
+	if session.term.takeOutput != nil {
+		session.term.takeOutput()
+	}
 	list := &state.completion.list
-	if !list.active || len(list.candidates) == 0 {
+	if !list.active || list.sessionID != session.ID || list.owner != session.term || len(list.candidates) == 0 {
 		return false
 	}
 	if state.completionCycleEchoing(session) {
-		// The row just typed has not been shown yet; keep this press for a
-		// moment instead of stepping from a line the user cannot see.
+		index, ok := completionCycleRowNear(list.candidates, list.cycle.index+delta, delta)
+		if !ok {
+			return false
+		}
+		list.cycle.index = index
+		list.selected = index
+		list.clamp()
 		return true
 	}
 	t := session.term
+	if list.auto && !list.cycle.active && t.promptVersion != list.version {
+		// Typed characters after the list opened are still echoing; keep the
+		// key until the rebuilt candidates arrive instead of editing stale text.
+		return true
+	}
 	line, ok := t.recorder.LineAllowingSuggestion(cmdhistory.TermScreen{Term: t.screen})
 	if !ok || cmdhistory.Secret(line) {
 		return false
@@ -1552,33 +1414,124 @@ func (state *State) completionStep(session *Session, delta int) bool {
 		// The shortcut's list starts on its first row; Shift+Tab steps back
 		// from it, as it would from any highlighted row.
 		base, start = line, list.selected-1
+	case list.selected >= 0 && list.selected < len(list.candidates) && list.candidates[list.selected].SnippetSend:
+		// A highlighted send row already leaves the typed label untouched, so
+		// Tab steps to the next row instead of repeating a visual no-op.
+		base, start = line, list.selected+delta
 	case list.selected >= 0:
 		base, start = line, list.selected
 	case delta < 0:
 		base, start = line, len(list.candidates)-1
 	}
-	index, ok := completionTypableRowNear(list.candidates, start, delta)
+	index, ok := completionCycleRowNear(list.candidates, start, delta)
 	if !ok {
 		return false
 	}
 	return state.completionTypeRow(session, list, index, base, line)
 }
 
-// completionFollowSelection types the typable row the arrows moved to once a
-// Tab cycle has a row on the line, so the highlight and the prompt agree. Rows
-// that only open the quick command flow are stepped over. It reports whether
-// the list may keep the key.
+// completionFollowSelection keeps the prompt line aligned with the row the
+// arrows moved to once a Tab cycle is active: a typable row is written onto the
+// line, and a quick-command send row restores the typed base so Enter pastes
+// its command. It reports whether the list may keep the key.
 func (state *State) completionFollowSelection(session *Session, step int) bool {
 	list := &state.completion.list
-	if !list.cycle.active || state.completionCycleEchoing(session) {
+	if !list.cycle.active {
 		return true
 	}
-	index, ok := completionTypableRowNear(list.candidates, list.selected, step)
+	if session != nil && session.term != nil && session.term.takeOutput != nil {
+		session.term.takeOutput()
+	}
+	if !list.active || !list.cycle.active {
+		return false
+	}
+	index, ok := completionCycleRowNear(list.candidates, list.selected, step)
 	if !ok {
 		return false
 	}
 	list.selected = index
+	list.clamp()
+	if state.completionCycleEchoing(session) {
+		list.cycle.index = index
+		return true
+	}
 	return state.completionTypeRow(session, list, index, list.cycle.base, list.cycle.line)
+}
+
+// completionSyncCycle sends a coalesced cycle row once the previous in-flight
+// row has finished echoing onto the screen.
+func (state *State) completionSyncCycle(session *Session, current string) bool {
+	list := &state.completion.list
+	index := list.cycle.index
+	if index < 0 || index >= len(list.candidates) {
+		return false
+	}
+	if completionCycleLine(list.cycle.base, list.candidates[index]) == current {
+		return true
+	}
+	return state.completionTypeRow(session, list, index, list.cycle.base, current)
+}
+
+// completionFlushPendingCycle flushes any coalesced Tab-cycle row before new
+// user input reaches the shell.
+func (state *State) completionFlushPendingCycle(session *Session) {
+	list := &state.completion.list
+	if session == nil || !list.active || !list.cycle.active || list.sessionID != session.ID {
+		return
+	}
+	state.completionFlushCycle(session)
+}
+
+// completionFlushCycle sends any coalesced Tab-cycle row that moved ahead of
+// the shell while an earlier row echoed. It reports whether the cycle's chosen
+// row is on (or queued for) the prompt line.
+func (state *State) completionFlushCycle(session *Session) bool {
+	if session == nil || session.term == nil {
+		return false
+	}
+	if session.term.takeOutput != nil {
+		session.term.takeOutput()
+	}
+	list := &state.completion.list
+	if !list.active || !list.cycle.active || list.sessionID != session.ID || list.owner != session.term {
+		return false
+	}
+	index := list.cycle.index
+	if index < 0 || index >= len(list.candidates) {
+		return false
+	}
+	candidate := list.candidates[index]
+	if !completionRowSafe(candidate) {
+		return false
+	}
+	target := completionCycleLine(list.cycle.base, candidate)
+	if len(target) > cmdhistory.MaxCommand || strings.IndexFunc(target, unicode.IsControl) >= 0 || cmdhistory.Secret(target) {
+		return false
+	}
+	if target == list.cycle.line {
+		return true
+	}
+	if !state.completionCycleEchoing(session) {
+		return state.completionTypeRow(session, list, index, list.cycle.base, list.cycle.line)
+	}
+	owner := state.cycleInFlightOwner(list.suggestionSnapshot, list.cycle.line)
+	if owner == nil {
+		return false
+	}
+	if edit := completionLineEdit(list.cycle.line, target, owner.term.backspace.byte()); edit != nil {
+		state.completion.typingCycle = true
+		accepted := owner.term.sendInput(edit, false, true)
+		state.completion.typingCycle = false
+		if !accepted {
+			return false
+		}
+		owner.term.suggestionPending = &suggestionEcho{line: target, token: owner.term.folderToken, epoch: owner.term.inputGuard.epoch}
+	}
+	list.cycle.line = target
+	list.selected = index
+	list.suggestionSnapshot = state.captureSuggestion(owner, target)
+	list.clamp()
+	return true
 }
 
 // completionTypeRow writes the row at index onto the prompt line, replacing
@@ -1601,7 +1554,10 @@ func (state *State) completionTypeRow(session *Session, list *completionPopup, i
 	if len(target) > cmdhistory.MaxCommand || strings.IndexFunc(target, unicode.IsControl) >= 0 {
 		return false
 	}
+	wasAccepting := state.completion.accepting
+	state.completion.accepting = true
 	owner := state.suggestionOwner(state.captureSuggestion(session, current))
+	state.completion.accepting = wasAccepting
 	if owner == nil || !state.completionEligible(owner) {
 		return false
 	}
@@ -1626,60 +1582,92 @@ func (state *State) completionTypeRow(session *Session, list *completionPopup, i
 // the session, terminal, prompt version and line the list was built from; a
 // mismatch drops the acceptance silently.
 func (state *State) acceptCompletion(session *Session) {
+	state.acceptCompletionWith(session, false)
+}
+
+func (state *State) acceptCompletionWith(session *Session, runQuickCommand bool) {
 	list := state.completion.list
+	if !list.active {
+		return
+	}
+	// Draining output during acceptance or revalidation must neither reopen the
+	// automatic menu nor fire a coalesced cycle edit before the chosen row acts.
+	wasAccepting := state.completion.accepting
+	state.completion.accepting = true
+	defer func() { state.completion.accepting = wasAccepting }()
+	drained := false
 	if list.cycle.active {
+		if session != nil && session.term != nil && session.term.takeOutput != nil {
+			session.term.takeOutput()
+		}
+		drained = true
+		list = state.completion.list
+		if !list.active {
+			return
+		}
 		send := list.selected >= 0 && list.selected < len(list.candidates) && list.candidates[list.selected].SnippetSend
 		if !send {
 			// Tab has already put a row on the line: a click replaces that row
 			// with the chosen one instead of appending a second suffix to it.
-			ok := state.completionTypeRow(session, &list, list.selected, list.cycle.base, list.cycle.line)
+			state.completion.list.cycle.index = list.selected
+			ok := state.completionFlushCycle(session)
 			state.closeCompletionList()
 			if ok {
 				state.completionHold(session, list.auto)
 			}
 			return
 		}
-		// A send row has no text of its own: the ordinary acceptance below
-		// clears the line and opens the quick command flow.
+		if state.completionCycleEchoing(session) {
+			owner := state.cycleInFlightOwner(list.suggestionSnapshot, list.cycle.line)
+			state.closeCompletionList()
+			if owner == nil {
+				return
+			}
+			owner.term.suggestionPending = nil
+			state.typeQuickCommand(owner, list.candidates[list.selected].SnippetIndex, runQuickCommand)
+			state.completionHold(owner, list.auto)
+			return
+		}
+		// A send row has no text of its own: the ordinary acceptance below puts
+		// the quick command on the prompt (and runs it when Enter finished a
+		// Tab cycle, matching a single-line quick command).
+	}
+	selected := list.selected
+	hasCandidate := selected >= 0 && selected < len(list.candidates)
+	var candidate completion.Candidate
+	if hasCandidate {
+		candidate = list.candidates[selected]
+	}
+	snapshot := list.suggestionSnapshot
+	auto := list.auto
+	if !drained && session != nil && session.term != nil && session.term.takeOutput != nil {
+		session.term.takeOutput()
 	}
 	state.closeCompletionList()
-	// Revalidating drains output, and that pump may try to open the automatic
-	// menu again for a line that has not changed yet.
-	state.completion.accepting = true
-	defer func() { state.completion.accepting = false }()
-	if !list.active || list.selected < 0 || list.selected >= len(list.candidates) {
+	if !hasCandidate {
 		return
 	}
-	session = state.suggestionOwner(list.suggestionSnapshot)
+	session = state.suggestionOwner(snapshot)
 	if session == nil || !state.completionEligible(session) {
 		return
 	}
-	candidate := list.candidates[list.selected]
 	switch {
 	case candidate.Kind == completion.KindPath:
 		state.sendPathSuggestion(session, candidate.Insert)
 	case candidate.SnippetSend:
-		// The quick command cannot be typed into the prompt. Clear the label
-		// the row named, then hand the command to the flow that sends it: a
-		// template's dialog already shows the resolved preview and asks for its
-		// values, so it is the confirmation itself; several lines have no such
-		// dialog, and the snippet picker is where the user confirms them. The
-		// completion list never runs anything.
-		if !state.clearPromptLine(session) {
-			break
-		}
-		if index := candidate.SnippetIndex; index >= 0 && index < len(state.snippets.list) &&
-			snippetHasVariables(state.snippets.list[index].Command) {
-			state.openSnippetVariablesDialog(index, session.ID, false)
-			break
-		}
-		state.openSnippetPickerAt(candidate.SnippetIndex)
+		// The quick command cannot be typed into the prompt as the user's own
+		// keys, so it is pasted as text instead. When Enter finishes a Tab
+		// cycle, run it immediately so it matches a single-line quick command
+		// in the same cycle; arrow-selection, Right, and click only paste it.
+		// A template has no value yet and a line break may not be pasteable, so
+		// those stay with the flows that ask before sending.
+		state.typeQuickCommand(session, candidate.SnippetIndex, runQuickCommand)
 	case candidate.ReplaceLine:
 		state.sendReplacement(session, candidate.Insert)
 	default:
 		state.sendSuggestion(session, candidate.Insert, candidate.FromCatalog)
 	}
-	state.completionHold(session, list.auto)
+	state.completionHold(session, auto)
 }
 
 // completionHold keeps an automatic list from reopening on the echo of an
@@ -1729,7 +1717,7 @@ func (state *State) clickCompletion(id gfx.ID) bool {
 // declareCompletionList declares the open list as a page Popover over the grid,
 // anchored to the cursor cell and flipped above it when the terminal has no room
 // below. The rows themselves stay hand-painted in the popover's body slot.
-func (state *State) declareCompletionList(c ui.C, session *Session, bounds gfx.Rect, geometry terminalGeometry) {
+func (state *State) declareCompletionList(session *Session, bounds gfx.Rect, geometry terminalGeometry) {
 	list := &state.completion.list
 	if !list.active || list.sessionID != session.ID || state.modal != modalNone {
 		list.open = false
@@ -1749,20 +1737,20 @@ func (state *State) declareCompletionList(c ui.C, session *Session, bounds gfx.R
 	anchorRect := gfx.Rect{X: x, Y: y, Width: max(cellWidth, 2), Height: max(cellHeight, 2)}
 
 	visible := min(len(list.candidates), completionRows)
-	width := state.completionWidth(c.Canvas())
+	width := state.completionWidth(ui.Canvas())
 	// The page Popover reserves its border in the layout; the old card painted
 	// it inside. Shortening the slot by the two border pixels makes the surface
 	// and the body land where the old popover put them.
 	list.visibleRows = visible
 	list.slotHeight = float32(max(visible, 1))*completionRowHeight + 4 - 2
-	list.c = c
+
 	if list.body == nil {
 		list.body = state.declareCompletionListBody
 	}
 	if list.draw == nil {
 		list.draw = state.drawCompletionListBody
 	}
-	anchor := ui.Slot(c).Absolute().Left(anchorRect.X-bounds.X).Top(anchorRect.Y-bounds.Y).
+	anchor := ui.Slot().Absolute().Left(anchorRect.X-bounds.X).Top(anchorRect.Y-bounds.Y).
 		Size(anchorRect.Width, anchorRect.Height)
 	list.open = true
 	spec := ui.PopoverSpec{
@@ -1778,7 +1766,7 @@ func (state *State) declareCompletionList(c ui.C, session *Session, bounds gfx.R
 		// play its entrance.
 		Instant: true,
 	}
-	if ui.Popover(c, anchor, &list.open, spec, list.body) {
+	if ui.Popover(anchor, &list.open, spec, list.body) {
 		list.open = false
 	}
 }
@@ -1786,7 +1774,7 @@ func (state *State) declareCompletionList(c ui.C, session *Session, bounds gfx.R
 // declareCompletionListBody declares the one slot that paints the list's rows.
 func (state *State) declareCompletionListBody() {
 	list := &state.completion.list
-	ui.Slot(list.c).FillWidth().Height(list.slotHeight).Draw(list.draw)
+	ui.Slot().FillWidth().Height(list.slotHeight).Draw(list.draw)
 }
 
 // drawCompletionListBody paints the rows into the old popover's body box. The
@@ -1847,22 +1835,26 @@ func (state *State) paintCompletionRows(canvas *gfx.Canvas, body gfx.Rect, visib
 		})
 		if candidate.Kind == completion.KindPath || candidate.Snippet {
 			// A path and a quick command each carry the glyph their row stands
-			// for: the file or folder, or the lightning the sidebar uses for the
-			// user's quick commands. A command or option borrowed from history
-			// or the catalog gets no invented glyph, and the column they leave
-			// empty keeps every row's text on one line.
-			icon := lucideIcons[iconSnippets]
-			if candidate.Kind == completion.KindPath {
-				icon = lucideIcons[iconFile]
-				if candidate.Dir {
-					icon = lucideIcons[iconFolderOpen]
+			// for: the file or folder, or the icon the user gave the quick
+			// command (the lightning when it kept the automatic one). A command
+			// or option borrowed from history or the catalog gets no invented
+			// glyph, and the column they leave empty keeps every row's text on
+			// one line.
+			icon := state.completionRowIcon(candidate)
+			iconColor := state.pal.faint
+			tinted := false
+			if candidate.Snippet {
+				if accent := hostAccent(state.snippets.groupColor(candidate.SnippetGroup)); accent.Alpha > 0 {
+					// A quick command's glyph carries its group's colour, the same
+					// marking the Snippets page puts on the group's folder, so the
+					// row says which group it belongs to here as it does there.
+					iconColor, tinted = accent, true
 				}
 			}
-			iconColor := state.pal.faint
 			switch {
 			case selected:
 				iconColor = state.pal.onAccent
-			case hovered:
+			case hovered && !tinted:
 				iconColor = state.pal.text
 			}
 			iconRect := gfx.Rect{
@@ -1890,6 +1882,19 @@ func (state *State) paintCompletionRows(canvas *gfx.Canvas, body gfx.Rect, visib
 		// not the parent they share.
 		canvas.Label(canvas.FitLineMiddle(candidate.Text, textStyle.Size, textStyle.Weight, text.Width), text, textStyle)
 	}
+}
+
+// completionRowIcon is the glyph a row shows: a path's file or the folder it
+// opens, the icon the user gave a quick command, or the automatic command mark
+// for a quick command that kept it.
+func (state *State) completionRowIcon(candidate *completion.Candidate) gfx.Icon {
+	if candidate.Kind == completion.KindPath {
+		if candidate.Dir {
+			return lucideIcons[iconFolderOpen]
+		}
+		return lucideIcons[iconFile]
+	}
+	return state.snippetIconArt(snippetIconFrom(candidate.SnippetIcon))
 }
 
 // completionWidth measures the widest row, within the list's bounds.

@@ -9,7 +9,7 @@ import (
 )
 
 func TestOrderAndLookup(t *testing.T) {
-	want := []string{NameListSessions, NameListHosts, NameTerminalRead, NameTerminalExec, NameTerminalStart, NameTerminalPoll, NameTerminalStop, NameToolOutputRead, NameTerminalExecMany, NameSFTPList, NameSFTPRead, NameSFTPWrite, NameSFTPRemove, NameDesktopScreenshot, NameDesktopAct, NameRZSZUpload, NameRZSZDownload, NameRZSZStatus}
+	want := []string{NameListSessions, NameListHosts, NameTerminalRead, NameTerminalExec, NameTerminalSend, NameTerminalStart, NameTerminalPoll, NameTerminalStop, NameToolOutputRead, NameTerminalExecMany, NameSFTPList, NameSFTPRead, NameSFTPWrite, NameSFTPRemove, NameDesktopScreenshot, NameDesktopAct, NameRZSZUpload, NameRZSZDownload, NameRZSZStatus}
 	var got []string
 	for _, s := range All() {
 		got = append(got, s.Name)
@@ -53,7 +53,7 @@ func jsonNames(t *testing.T, v any) []string {
 
 func TestSchemasMatchArgs(t *testing.T) {
 	args := map[string]any{
-		NameListSessions: ListSessionsArgs{}, NameListHosts: ListHostsArgs{}, NameTerminalRead: TerminalReadArgs{}, NameTerminalExec: TerminalExecArgs{}, NameTerminalStart: TerminalStartArgs{}, NameTerminalPoll: TerminalPollArgs{}, NameTerminalStop: TerminalStopArgs{}, NameToolOutputRead: ToolOutputReadArgs{}, NameTerminalExecMany: TerminalExecManyArgs{},
+		NameListSessions: ListSessionsArgs{}, NameListHosts: ListHostsArgs{}, NameTerminalRead: TerminalReadArgs{}, NameTerminalExec: TerminalExecArgs{}, NameTerminalSend: TerminalSendArgs{}, NameTerminalStart: TerminalStartArgs{}, NameTerminalPoll: TerminalPollArgs{}, NameTerminalStop: TerminalStopArgs{}, NameToolOutputRead: ToolOutputReadArgs{}, NameTerminalExecMany: TerminalExecManyArgs{},
 		NameSFTPList: SFTPListArgs{}, NameSFTPRead: SFTPReadArgs{}, NameSFTPWrite: SFTPWriteArgs{}, NameSFTPRemove: SFTPRemoveArgs{},
 		NameRZSZUpload: RZSZUploadArgs{}, NameRZSZDownload: RZSZDownloadArgs{}, NameRZSZStatus: RZSZStatusArgs{},
 		NameDesktopScreenshot: DesktopScreenshotArgs{}, NameDesktopAct: DesktopActArgs{},
@@ -112,6 +112,7 @@ func TestDecoders(t *testing.T) {
 	ls := func(b []byte) (any, error) { return DecodeListSessions(b) }
 	tr := func(b []byte) (any, error) { return DecodeTerminalRead(b) }
 	te := func(b []byte) (any, error) { return DecodeTerminalExec(b) }
+	tsen := func(b []byte) (any, error) { return DecodeTerminalSend(b) }
 	sl := func(b []byte) (any, error) { return DecodeSFTPList(b) }
 	sr := func(b []byte) (any, error) { return DecodeSFTPRead(b) }
 	sw := func(b []byte) (any, error) { return DecodeSFTPWrite(b) }
@@ -123,8 +124,9 @@ func TestDecoders(t *testing.T) {
 		{"ls unknown", `{"a":1}`, ls, nil, true},
 		{"ls array", `[]`, ls, nil, true},
 
-		{"tr defaults", `{}`, tr, TerminalReadArgs{Lines: 60, Scope: "screen"}, false},
-		{"tr full", `{"session":"s1","lines":500,"scope":"scrollback"}`, tr, TerminalReadArgs{"s1", 500, "scrollback"}, false},
+		{"tr defaults", `{}`, tr, TerminalReadArgs{Scope: "screen"}, false},
+		{"tr scrollback default", `{"scope":"scrollback"}`, tr, TerminalReadArgs{Lines: 60, Scope: "scrollback"}, false},
+		{"tr full", `{"session":"s1","lines":500,"scope":"scrollback"}`, tr, TerminalReadArgs{Session: "s1", Lines: 500, Scope: "scrollback"}, false},
 		{"tr lines 0", `{"lines":0}`, tr, nil, true},
 		{"tr lines 501", `{"lines":501}`, tr, nil, true},
 		{"tr lines float", `{"lines":1.5}`, tr, nil, true},
@@ -150,6 +152,18 @@ func TestDecoders(t *testing.T) {
 		{"te timeout 601", `{"command":"a","timeout_seconds":601}`, te, nil, true},
 		{"te timeout neg", `{"command":"a","timeout_seconds":-1}`, te, nil, true},
 		{"te wrong type", `{"command":["a"]}`, te, nil, true},
+
+		{"ts enter", `{"session":"s1","enter":true}`, tsen, TerminalSendArgs{Session: "s1", Enter: true}, false},
+		{"ts ctrl-c", `{"data":"\u0003"}`, tsen, TerminalSendArgs{Data: "\x03"}, false},
+		{"ts both", `{"data":"y","enter":true}`, tsen, TerminalSendArgs{Data: "y", Enter: true}, false},
+		{"ts newline", `{"data":"a\r\nb"}`, tsen, TerminalSendArgs{Data: "a\r\nb"}, false},
+		{"ts max", `{"data":` + q(big(8192)) + `}`, tsen, TerminalSendArgs{Data: big(8192)}, false},
+		{"ts too long", `{"data":` + q(big(8193)) + `}`, tsen, nil, true},
+		{"ts empty", `{}`, tsen, nil, true},
+		{"ts empty data", `{"data":"","enter":false}`, tsen, nil, true},
+		{"ts nul", `{"data":"a\u0000b"}`, tsen, nil, true},
+		{"ts unknown", `{"data":"x","command":"y"}`, tsen, nil, true},
+		{"ts wrong type", `{"data":6}`, tsen, nil, true},
 
 		{"sl ok", `{"path":"/etc"}`, sl, SFTPListArgs{Path: "/etc"}, false},
 		{"sl missing", `{}`, sl, nil, true},
@@ -290,11 +304,11 @@ func TestHeadlessCatalogDropsTheScreenAndStopsPromisingATerminal(t *testing.T) {
 
 func TestHeadlessFullAccessAddsFileChangesWithoutInventingATerminal(t *testing.T) {
 	full := Headless(HeadlessOptions{Commands: true, WriteFiles: true})
-	// Dropped from the window catalog: terminal_read, tool_output_read, the
-	// three rz/sz tools and the two desktop tools. The job tools stay: they run
-	// on exec channels of their own. Three host metadata tools and the two host
-	// status tools are added.
-	if len(full) != len(All())-7+3+2 {
+	// Dropped from the window catalog: terminal_read, terminal_send,
+	// tool_output_read, the three rz/sz tools and the two desktop tools. The job
+	// tools stay: they run on exec channels of their own. Three host metadata
+	// tools and the two host status tools are added.
+	if len(full) != len(All())-8+3+2 {
 		t.Fatal("full access did not expose every tool that works without a terminal")
 	}
 	var writes int

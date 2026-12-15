@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"motty/internal/shellkind"
@@ -136,11 +137,11 @@ func TestWhatIsTypedIsEscapedAndALoneCRBecomesCRNUL(t *testing.T) {
 	if got := readN(t, server, 6); string(got) != "a\r\nb\xff\xff" {
 		t.Fatalf("sent %q", got)
 	}
-	// In binary mode a carriage return goes as it is.
+	// Binary mode preserves both CR LF and a bare carriage return.
 	server.Write([]byte{iac, do, optBinary})
 	readN(t, server, 3)
-	session.Write([]byte("x\r"))
-	if got := readN(t, server, 2); string(got) != "x\r" {
+	session.Write([]byte("x\r\ny\r"))
+	if got := readN(t, server, 5); string(got) != "x\r\ny\r" {
 		t.Fatalf("binary send %q", got)
 	}
 }
@@ -187,6 +188,31 @@ func TestInputToAServerThatNeverReadsIsRefusedNotQueuedForever(t *testing.T) {
 	if !refused {
 		t.Fatal("input was queued without a bound")
 	}
+}
+
+func TestSessionWakesWhenRejectedInputCanBeRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wakes := 0
+		session, server := pair(t, Config{Notify: func() { wakes++ }})
+		if !session.Write([]byte("x")) {
+			t.Fatal("could not start the writer")
+		}
+		synctest.Wait()
+		report := []byte("\x1b[O")
+		if !session.Write(make([]byte, maxPendingInput)) || session.Write(report) || wakes != 0 {
+			t.Fatal("full queue should reject the focus report without waking")
+		}
+		readN(t, server, 1)
+		synctest.Wait()
+		if wakes != 1 || !session.Write(report) {
+			t.Fatalf("queue freed space with %d wake(s)", wakes)
+		}
+		got := readN(t, server, maxPendingInput+len(report))
+		synctest.Wait()
+		if !bytes.HasSuffix(got, report) || wakes != 1 {
+			t.Fatalf("retried report = %q, wakes = %d", got[maxPendingInput:], wakes)
+		}
+	})
 }
 
 func TestDialUsesTheDialerAndReportsItsFailure(t *testing.T) {

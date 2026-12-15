@@ -35,10 +35,10 @@ func (state *State) connectSortLabel(choice connectSortChoice) string {
 }
 
 // Only choosing a host sort changes the saved preference for the next opening.
-func (state *State) declareConnectSort(c ui.C) {
+func (state *State) declareConnectSort() {
 	palette := &state.commandPalette
-	ui.Stack(c).Absolute().Left(palette.sortLeft).Top(palette.sortTop).Width(palette.sortWidth).Height(palette.sortHeight).Children(func() {
-		if !ui.Choice(c, &palette.sort, connectSortChoices[:], state.connectSortLabel).Fill().Changed() {
+	ui.Stack().Absolute().Left(palette.sortLeft).Top(palette.sortTop).Width(palette.sortWidth).Height(palette.sortHeight).Children(func() {
+		if !ui.Choice(&palette.sort, connectSortChoices[:], state.connectSortLabel).Fill().Changed() {
 			return
 		}
 		if palette.sort == connectSortDefault || palette.sort == connectSortRecent {
@@ -87,7 +87,7 @@ func (state *State) rebuildRecentConnectPicker(rawQuery string) {
 			return
 		}
 		search := strings.ToLower(item.label + " " + item.detail)
-		if !matchesSearchWords(search, keywords) {
+		if !matchesConnectWords(search, item.label, keywords) {
 			return
 		}
 		group := ""

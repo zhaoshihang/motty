@@ -15,6 +15,8 @@ type AISettingsMessages struct {
 	ProviderEdit       string
 	ProviderDelete     string
 	ProviderEnabled    string // accessible name of a provider's switch
+	ProviderUse        string
+	ProviderInUse      string
 	ProviderKeySaved   string
 	ProviderNoKey      string
 	ProviderOfficial   string // shown for a provider that uses its official endpoint
@@ -74,27 +76,29 @@ type AISettingsMessages struct {
 	CLIFormDescription       string
 	CLIDefaultModel          string
 	CLIModelsNote            string
-	CLIModelsCheck           string
-	CodexModelsRefresh       string
+	CLIModelsUnsupported     string
+	CLIModelsFetchedFmt      string
+	CLIErrModels             string
 	CodexModelsUnavailable   string
 
-	CLIAuthTitle      string
-	CLIAuthLogin      string
-	CLIAuthDevice     string
-	CLIAuthRecheck    string
-	CLIAuthUnknown    string
-	CLIAuthSignedOut  string
-	CLIAuthConfigured string
-	CLIAuthChecking   string
-	CLIAuthSigningIn  string
-	CLIAuthFailed     string
-	CLIAuthCanceled   string
-	CLIAuthTimeout    string
-	CLIAuthSensitive  string
-	CLIErrInstall     string
-	CLIErrVersion     string
-	CLIErrLogin       string
-	CLIErrRunFmt      string
+	CLIAuthTitle            string
+	CLIAuthLogin            string
+	CLIAuthDevice           string
+	CLIAuthRecheck          string
+	CLIAuthUnknown          string
+	CLIAuthSignedOut        string
+	CLIAuthConfigured       string
+	CLIAuthChecking         string
+	CLIAuthSigningIn        string
+	CLIAuthFailed           string
+	CLIAuthCanceled         string
+	CLIAuthTimeout          string
+	CLIAuthSensitive        string
+	CLIErrInstall           string
+	CLIErrVersion           string
+	CLIErrLogin             string
+	CLIErrRunFmt            string
+	CLIErrImagesUnsupported string
 
 	CLIErrCompatibilityFmt string
 	CLIErrCheckUnavailable string
@@ -152,31 +156,32 @@ type AISettingsMessages struct {
 	DeleteConfirm string
 
 	// Models.
-	ModelsTitle       string
-	ModelsNoProvider  string
-	ModelsOfFmt       string
-	ModelsDescFmt     string
-	ModelsFetch       string
-	ModelsFetching    string
-	ModelsCancel      string
-	ModelsFetchedFmt  string
-	ModelsFailedFmt   string
-	ModelsEmpty       string
-	ModelDefault      string
-	ModelUse          string
-	ModelEnabled      string // accessible name of a model's switch
-	ModelAddPH        string
-	ModelAdd          string
-	ModelPageFmt      string
-	ModelPrev         string
-	ModelNext         string
-	ModelSearchPH     string
-	ModelsSearchEmpty string
+	ModelsTitle            string
+	ModelsNoProvider       string
+	ModelsOfFmt            string
+	ModelsDescFmt          string
+	ModelsDescRefreshedFmt string
+	ModelsRefresh          string
+	ModelsFetching         string
+	ModelsCancel           string
+	ModelsFetchedFmt       string
+	ModelsFailedFmt        string
+	ModelsEmpty            string
+	ModelDefault           string
+	ModelUse               string
+	ModelDelete            string
+	ModelDeleteManualOnly  string
+	ModelDeleteInUse       string
+	ModelEnabled           string // accessible name of a model's switch
+	ModelAddPH             string
+	ModelAdd               string
+	ModelExpandAll         string
+	ModelCollapse          string
+	ModelSearchPH          string
+	ModelsSearchEmpty      string
 
 	// Model filtering and sorting
 	ModelFilterAll       string
-	ModelFilterAvailable string
-	ModelFilterFailed    string
 	ModelFilterEnabled   string
 	ModelSortLabel       string
 	ModelSortDefault     string
@@ -186,6 +191,7 @@ type AISettingsMessages struct {
 
 	// Probing.
 	ModelsProbeAll    string
+	ModelsProbeTip    string
 	ModelsProbeCancel string
 	ProbeDialogTitle  string
 	ProbeDialogDesc   string
@@ -194,8 +200,10 @@ type AISettingsMessages struct {
 	ProbeConcurrency  string
 	ProbeTimeout      string
 	ModelProbe        string
+	ModelProbeTip     string
 	ModelProbing      string
 	ModelProbeSkipped string
+	ProbeTimedOut     string
 	ModelProbeFailed  string
 	ModelTagReasoning string
 
@@ -222,6 +230,9 @@ type AISettingsMessages struct {
 	ModelReasoningTagOff      string
 
 	// Behaviour.
+	Instructions            string
+	InstructionsDesc        string
+	InstructionsPH          string
 	BehaviourTitle          string
 	AutoRun                 string
 	AutoRunDesc             string
@@ -339,4 +350,12 @@ type AISettingsMessages struct {
 	AgentOutcomeOK           string
 	AgentOutcomeFailed       string
 	AgentOutcomeRefused      string
+
+	// The provider picker's two columns: the providers Motty supports itself and
+	// the sponsored entries. FormGetKey is the button beside the key field of a
+	// form filled from a sponsor, which opens where the sponsor's readers get
+	// a key.
+	FormPresetSupported string
+	FormPresetSponsors  string
+	FormGetKey          string
 }

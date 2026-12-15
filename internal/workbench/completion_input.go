@@ -8,6 +8,7 @@ import (
 	"motty/internal/cmdhistory"
 	"motty/internal/completion"
 	"motty/internal/pathcomp"
+	"motty/internal/term"
 )
 
 // A suggestion is proof about one echoed line, not permission to type into a
@@ -20,7 +21,6 @@ type suggestionSnapshot struct {
 	// row: closing the list clears that grant, so the proof carries it.
 	manual            bool
 	historyGeneration uint64
-	catalogGeneration uint64
 }
 
 func (state *State) captureSuggestion(session *Session, line string) suggestionSnapshot {
@@ -29,7 +29,6 @@ func (state *State) captureSuggestion(session *Session, line string) suggestionS
 		line:                      line,
 		manual:                    state.completion.manual,
 		historyGeneration:         state.completion.generation,
-		catalogGeneration:         state.completion.catalogGeneration,
 	}
 }
 
@@ -42,7 +41,7 @@ func (state *State) suggestionOwner(snapshot suggestionSnapshot) *Session {
 	if t.folderToken != snapshot.token || t.inputGuard.epoch != snapshot.epoch || t.promptVersion != snapshot.version {
 		return nil
 	}
-	if state.completion.generation != snapshot.historyGeneration || state.completion.catalogGeneration != snapshot.catalogGeneration {
+	if state.completion.generation != snapshot.historyGeneration {
 		return nil
 	}
 	if len(t.rx) > 0 {
@@ -55,13 +54,41 @@ func (state *State) suggestionOwner(snapshot suggestionSnapshot) *Session {
 	return session
 }
 
+// cycleInFlightOwner revalidates a session whose Tab cycle still has an edit in
+// flight: the caller has already drained queued output, so the screen has not
+// reached pendingLine yet and the proof is the snapshot recorded when
+// pendingLine was written plus suggestionPending itself.
+func (state *State) cycleInFlightOwner(snapshot suggestionSnapshot, pendingLine string) *Session {
+	session, ok := state.sessionByIDPointer(snapshot.sessionID)
+	if !ok || snapshot.owner == nil || session.term != snapshot.owner {
+		return nil
+	}
+	if state.broadcasting(session.ID) || state.historyClearing() || (state.history.suggestOff && !snapshot.manual) {
+		return nil
+	}
+	t := session.term
+	if t.folderToken != snapshot.token || t.inputGuard.epoch != snapshot.epoch || t.promptVersion != snapshot.version {
+		return nil
+	}
+	if state.completion.generation != snapshot.historyGeneration {
+		return nil
+	}
+	if len(t.rx) > 0 || cmdhistory.Secret(pendingLine) {
+		return nil
+	}
+	if t.suggestionPending == nil || t.suggestionPending.line != pendingLine {
+		return nil
+	}
+	if !state.completionEligible(session) {
+		return nil
+	}
+	return session
+}
+
 // sendSuggestion types one suffix into the session. Catalog-sourced text is
 // checked once more here, immediately before it becomes input: the importer
-// already refuses unsafe tokens and values, but a tampered or damaged cache
-// decoded later must not be able to type characters that neither a command
-// token nor a literal value can contain. Text learned from the user's own
-// history is their own input and is not constrained further than the
-// control-character guard below.
+// already refuses unsafe tokens and values, and this keeps the last step before
+// typing independent of the catalog's build.
 func (state *State) sendSuggestion(session *Session, suffix string, fromCatalog bool) {
 	if suffix == "" || len(suffix) > cmdhistory.MaxCommand || !utf8.ValidString(suffix) {
 		return
@@ -107,15 +134,59 @@ func (state *State) sendReplacement(session *Session, line string) {
 }
 
 // clearPromptLine deletes back to the start of the prompt line, the way
-// accepting a name row does, and reports whether the key was sent. A row that
-// opens the snippet send flow needs the typed label gone before the command is
-// sent there; if the key cannot be sent the row must do nothing rather than
-// send the command after the label.
+// accepting a name row does, and reports whether the key was sent. A row whose
+// command is pasted, or one that opens the snippet send flow, needs the typed
+// label gone first; if the key cannot be sent the row must do nothing rather
+// than paste or send the command after the label.
 func (state *State) clearPromptLine(session *Session) bool {
 	if session == nil || session.term == nil {
 		return false
 	}
 	return session.term.sendInput([]byte{0x15}, false, true)
+}
+
+// typeQuickCommand puts a quick command that cannot be typed as one line onto
+// the prompt as a paste. Enter finishing a Tab cycle runs it, respecting the
+// snippet's line-by-line setting; other acceptance leaves it for review.
+//
+// Templates keep the variables dialog; a multiline paste without bracketed
+// paste keeps the snippet picker unless explicit line-by-line execution was
+// selected.
+func (state *State) typeQuickCommand(session *Session, index int, run bool) bool {
+	if session == nil || session.term == nil || index < 0 || index >= len(state.snippets.list) {
+		return false
+	}
+	entry := state.snippets.list[index]
+	command := entry.Command
+	if snippetHasVariables(command) {
+		if !state.clearPromptLine(session) {
+			return false
+		}
+		state.openSnippetVariablesDialog(index, session.ID, false)
+		return true
+	}
+	multiline := strings.ContainsAny(command, "\r\n")
+	if run && multiline && entry.Lines {
+		if !state.clearPromptLine(session) {
+			return false
+		}
+		return state.startPasteQueue(session, splitPasteLines(command), true, pasteLineGap)
+	}
+	if multiline && !session.term.screen.Modes().BracketedPaste {
+		if !state.clearPromptLine(session) {
+			return false
+		}
+		state.openSnippetPickerAt(index)
+		return true
+	}
+	if !state.clearPromptLine(session) {
+		return false
+	}
+	input := term.EncodePaste(command, multiline)
+	if run {
+		input = append(input, '\r')
+	}
+	return state.typed(session, input)
 }
 
 // An accepted suffix must be echoed before the same screen can supply another
@@ -176,6 +247,9 @@ func (state *State) sendPathSuggestion(session *Session, suffix string) {
 // checked against the escape grammar it was built from; history and quick
 // commands keep the control-character refusal.
 func completionRowSafe(candidate completion.Candidate) bool {
+	if candidate.SnippetSend {
+		return candidate.SnippetIndex >= 0
+	}
 	insert := candidate.Insert
 	if insert == "" || len(insert) > cmdhistory.MaxCommand || !utf8.ValidString(insert) {
 		return false

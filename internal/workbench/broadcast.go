@@ -9,7 +9,6 @@ import (
 
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
-	"github.com/vivaui/viva/ui"
 )
 
 // Broadcast input: while a tab is broadcasting, what the user types into one of
@@ -61,6 +60,9 @@ const broadcastPaneLimit = 16
 // typed sends what the user typed to a session's shell and, when its tab is
 // broadcasting, to the shells of the other panes of the tab.
 func (state *State) typed(session *Session, input []byte) bool {
+	if len(input) > 0 && !userInterrupts(input) {
+		state.completionFlushPendingCycle(session)
+	}
 	accepted := session.term.send(input)
 	if accepted && state.broadcasting(session.ID) {
 		state.broadcastInput(session.ID, input, input, true, false)
@@ -82,6 +84,9 @@ func (state *State) typedKeyState(session *Session, input []byte) bool {
 func (state *State) typedWin32Key(session *Session, input, logical []byte, typing bool) bool {
 	if session.term.transferHoldsInput {
 		return false
+	}
+	if typing && len(logical) > 0 && !userInterrupts(logical) {
+		state.completionFlushPendingCycle(session)
 	}
 	unknown := typing && len(logical) == 0
 	accepted := session.term.sendLogicalInput(input, logical, true, typing, unknown)
@@ -122,6 +127,12 @@ func (state *State) broadcastOn() bool {
 }
 
 func (state *State) broadcastInput(source uint32, input, logical []byte, typing, unknown bool) {
+	state.forEachBroadcastPeer(source, func(peer *Session) {
+		peer.term.sendLogicalInput(input, logical, true, typing, unknown)
+	})
+}
+
+func (state *State) forEachBroadcastPeer(source uint32, send func(*Session)) {
 	workspaceID, _, ok := state.deck.PaneForSession(layoutcore.SessionID(source))
 	if !ok {
 		return
@@ -136,7 +147,7 @@ func (state *State) broadcastInput(source uint32, input, logical []byte, typing,
 				continue
 			}
 			if !peer.term.transferHoldsInput {
-				peer.term.sendLogicalInput(input, logical, true, typing, unknown)
+				send(peer)
 			}
 		}
 		return
@@ -151,7 +162,7 @@ func (state *State) broadcastInput(source uint32, input, logical []byte, typing,
 		}
 		if peer, ok := state.sessionByIDPointer(uint32(pane.SessionID)); ok && workspaceSessionState(peer) == workspacePaneConnected {
 			if !peer.term.transferHoldsInput {
-				peer.term.sendLogicalInput(input, logical, true, typing, unknown)
+				send(peer)
 			}
 		}
 	}
@@ -394,7 +405,7 @@ func (state *State) openBroadcastMenu() {
 	}
 }
 
-func (state *State) declareBroadcastMenu(c ui.C) {
+func (state *State) declareBroadcastMenu() {
 	menu := &state.broadcastMenu
 	if !menu.open {
 		return
@@ -456,7 +467,7 @@ func (state *State) declareBroadcastMenu(c ui.C) {
 		}
 		switchControl.Paint()
 	})
-	state.declareMenuAt(c, &menu.open, menu.anchor, false, &rows, func(id gfx.ID) { state.clickBroadcastMenu(id) })
+	state.declareMenuAt(&menu.open, menu.anchor, false, &rows, func(id gfx.ID) { state.clickBroadcastMenu(id) })
 }
 
 // clickBroadcastMenu handles the menu's rows: a pane's checkbox, which leaves
@@ -538,6 +549,7 @@ func (state *State) clickBroadcastMenu(id gfx.ID) bool {
 // id was one of them.
 func (state *State) clickTerminalTools(id gfx.ID) bool {
 	switch {
+	case state.clickThemeManagement(id):
 	case id == hitBroadcast:
 		state.openBroadcastMenu()
 	case id == hitBroadcastTab:
@@ -580,6 +592,8 @@ func (state *State) clickTerminalTools(id gfx.ID) bool {
 	case id == hitSettingsInputClick:
 		state.terminalInputClickOff = !state.terminalInputClickOff
 		state.save()
+	case id == hitSettingsWordWrap:
+		state.toggleTerminalWordWrap()
 	case id == hitSettingsLigatures:
 		state.terminalLigaturesOff = !state.terminalLigaturesOff
 		state.save()

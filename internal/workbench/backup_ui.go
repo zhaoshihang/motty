@@ -89,7 +89,13 @@ type syncState struct {
 	// etag identifies the version of the file this computer last uploaded or
 	// downloaded, so an upload never replaces one it has not seen.
 	etag string
-	last time.Time
+	// retryTag is the version the last upload was conditioned on when the
+	// server refused it. When a retry reads the same version back, the server
+	// is refusing a conditional upload it cannot honor (a proxy that serves weak
+	// entity tags but compares them strongly, say), so that retry sends the file
+	// unconditionally instead of failing every upload after the first.
+	retryTag string
+	last     time.Time
 	// working is set while a request is on its way.
 	working bool
 	// manual is set when syncing only happens when the user asks for it.
@@ -748,6 +754,7 @@ func (state *State) syncFailed(err error) {
 	state.sync.working = false
 	state.sync.err = state.backupErrorText(err)
 	state.status = fmt.Sprintf(state.messages.Tools.SyncFailedFmt, state.sync.err)
+	state.sync.retryTag = ""
 	state.sync.runText = ""
 	if state.sync.manual || !syncRetryable(err) {
 		return
@@ -1036,26 +1043,26 @@ func (state *State) paintBackupSettings(page *settingsPage) {
 	page.groups(func() {
 		page.group(m.BackupGroupFile, func() {
 			page.actionRow(m.BackupExportRow, m.BackupExportDescription, false,
-				components.ButtonAction{ID: hitBackupExport, Label: m.BackupExport, Variant: components.ButtonOutline},
-				components.ButtonAction{ID: hitBackupRestore, Label: m.BackupRestore, Variant: components.ButtonOutline},
+				components.ButtonAction{ID: hitBackupExport, Label: m.BackupExport, Variant: components.ButtonDefault},
+				components.ButtonAction{ID: hitBackupRestore, Label: m.BackupRestore, Variant: components.ButtonDefault},
 			)
 		})
 		page.group(m.BackupGroupSync, func() {
 			// The services are seven buttons: in a narrow card they fold under one
 			// another instead of leaving the card.
 			page.actionRowFlow(m.SyncRow, row, false,
-				components.ButtonAction{ID: hitSyncConfigure, Label: m.SyncConfigure, Variant: components.ButtonOutline},
-				components.ButtonAction{ID: hitSyncConfigureS3, Label: m.SyncConfigureS3, Variant: components.ButtonOutline},
-				components.ButtonAction{ID: hitSyncConfigureGist, Label: m.SyncConfigureGist, Variant: components.ButtonOutline},
-				components.ButtonAction{ID: hitSyncConfigureGitee, Label: m.SyncConfigureGitee, Variant: components.ButtonOutline},
-				components.ButtonAction{ID: hitSyncConfigureGitea, Label: m.SyncConfigureGitea, Variant: components.ButtonOutline},
-				components.ButtonAction{ID: hitSyncConfigureGitLab, Label: m.SyncConfigureGitLab, Variant: components.ButtonOutline},
-				components.ButtonAction{ID: hitSyncConfigureCNB, Label: m.SyncConfigureCNB, Variant: components.ButtonOutline},
+				components.ButtonAction{ID: hitSyncConfigure, Label: m.SyncConfigure, Variant: components.ButtonDefault},
+				components.ButtonAction{ID: hitSyncConfigureS3, Label: m.SyncConfigureS3, Variant: components.ButtonDefault},
+				components.ButtonAction{ID: hitSyncConfigureGist, Label: m.SyncConfigureGist, Variant: components.ButtonDefault},
+				components.ButtonAction{ID: hitSyncConfigureGitee, Label: m.SyncConfigureGitee, Variant: components.ButtonDefault},
+				components.ButtonAction{ID: hitSyncConfigureGitea, Label: m.SyncConfigureGitea, Variant: components.ButtonDefault},
+				components.ButtonAction{ID: hitSyncConfigureGitLab, Label: m.SyncConfigureGitLab, Variant: components.ButtonDefault},
+				components.ButtonAction{ID: hitSyncConfigureCNB, Label: m.SyncConfigureCNB, Variant: components.ButtonDefault},
 			)
 			page.toggleRow(m.SyncAuto, m.SyncAutoDescription, !state.sync.manual, hitSyncAuto)
 			page.actionRowWrap(m.SyncRunRow, run, !state.sync.configured() || state.sync.working,
-				components.ButtonAction{ID: hitSyncNow, Label: m.SyncNow, Variant: components.ButtonOutline},
-				components.ButtonAction{ID: hitSyncRestore, Label: m.SyncRestore, Variant: components.ButtonOutline},
+				components.ButtonAction{ID: hitSyncNow, Label: m.SyncNow, Variant: components.ButtonDefault},
+				components.ButtonAction{ID: hitSyncRestore, Label: m.SyncRestore, Variant: components.ButtonDefault},
 			)
 		})
 		page.group(m.SyncScopeGroup, func() {

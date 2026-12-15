@@ -38,6 +38,10 @@ type terminalSelection struct {
 	copied string
 }
 
+type terminalPrimaryOwner struct {
+	terminal *terminal
+}
+
 // terminalBlockModifiers is the chord held to start a block selection, by the
 // platform's own terminal: Option on macOS (Terminal), Alt on Windows (Windows
 // Terminal), and Ctrl+Alt on Linux (Konsole and Ghostty), where a window
@@ -298,7 +302,63 @@ func (state *State) selectAllTerminal(session *Session) bool {
 			selection.copied = text
 		}
 	}
+	state.publishTerminalPrimary(session.term)
 	return true
+}
+
+// publishTerminalPrimary mirrors the terminal's current selection into X11
+// PRIMARY independently of the optional CLIPBOARD copy-on-select preference.
+func (state *State) publishTerminalPrimary(terminal *terminal) {
+	if runtime.GOOS != "linux" || terminal == nil || state.options.SetPrimarySelection == nil {
+		return
+	}
+	if terminal.selection.selected {
+		if value := terminal.selection.text(terminal.screen); value != "" {
+			if err := state.options.SetPrimarySelection(value); err == nil {
+				*state.primaryOwnerRef() = terminalPrimaryOwner{terminal: terminal}
+			}
+			return
+		}
+	}
+	state.releaseTerminalPrimary(terminal)
+}
+
+func (state *State) primaryOwnerRef() *terminalPrimaryOwner {
+	if state.options.Group != nil {
+		return &state.options.Group.primaryOwner
+	}
+	return &state.primaryOwner
+}
+
+func (state *State) releaseTerminalPrimary(terminal *terminal) {
+	owner := state.primaryOwnerRef()
+	if owner.terminal != terminal {
+		return
+	}
+	if state.options.SetPrimarySelection != nil {
+		_ = state.options.SetPrimarySelection("")
+	}
+	*owner = terminalPrimaryOwner{}
+}
+
+func (state *State) releaseTerminalPrimaryOwner() {
+	owner := state.primaryOwnerRef()
+	if owner.terminal == nil {
+		return
+	}
+	if state.options.Group != nil {
+		found := false
+		for index := range state.sessions {
+			if state.sessions[index].term == owner.terminal {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return
+		}
+	}
+	state.releaseTerminalPrimary(owner.terminal)
 }
 
 // text is the selected text, wherever in the retained buffer it lies.
@@ -367,6 +427,8 @@ type terminalSelectionMatchKey struct {
 }
 
 type terminalSelectionKey struct {
+	unwrapped             bool
+	offset                int
 	text                  terminalSelectionTextKey
 	viewOffset            int
 	geometry              terminalGeometry
@@ -383,6 +445,7 @@ func (t *terminal) accessibleSelection(geometry terminalGeometry, cellWidth, cel
 		return nil
 	}
 	key := terminalSelectionKey{
+		unwrapped: t.unwrapActive(), offset: t.unwrapped.offset,
 		text: terminalSelectionTextKey{
 			anchor: t.selection.anchor, focus: t.selection.focus, block: t.selection.block, bufferVersion: t.screen.BufferVersion(),
 		},
@@ -398,8 +461,15 @@ func (t *terminal) accessibleSelection(geometry terminalGeometry, cellWidth, cel
 		selection.Text = t.selection.text(t.screen)
 	}
 	cols, rows := t.screen.Size()
-	for row := range rows {
-		if bounds := t.selectedRowBounds(geometry, row, cols, cellWidth, cellHeight); bounds.Width > 0 {
+	if t.unwrapActive() {
+		t.layoutUnwrapped(cols, rows, t.screen.Cursor())
+		rows = len(t.unwrapped.fragments)
+		geometry.area.X, geometry.area.Width = geometry.left, float32(cols)*cellWidth
+	}
+	for i := range rows {
+		f := t.fragment(i)
+		g := t.fragmentGeometry(geometry, f, cellWidth, cellHeight)
+		if bounds := t.selectedRowBounds(g, f.source, cols, cellWidth, cellHeight); bounds.Width > 0 {
 			selection.Bounds = append(selection.Bounds, bounds)
 		}
 	}
@@ -445,15 +515,63 @@ func (selection terminalSelection) span(lineNumber uint64, line term.Row, cols i
 	return max(from, 0), min(to, cols), from < to
 }
 
+// pasteFromRightClick runs the "Right-click to paste" action on the press. It
+// copies the selection, or pastes when there is none, following copy-on-select:
+// without it the right-click is the copy and the next one pastes; with it the
+// selection is already on the clipboard, so the right-click pastes at once. A
+// failed copy keeps the selection and pastes nothing, so nothing is silently
+// replaced.
+func (state *State) pasteFromRightClick(session *Session) gfx.EventResult {
+	terminal := session.term
+	selection := &terminal.selection
+	state.terminalMenu.open = false
+	if selection.selected {
+		text := selection.text(terminal.screen)
+		if !state.terminalCopyOnSelect || text != selection.copied {
+			if err := state.options.SetClipboardText(text); err != nil {
+				state.status = err.Error()
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+		}
+		selection.clear()
+		if !state.terminalCopyOnSelect {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+	}
+	state.pasteIntoTerminal(session)
+	return gfx.EventResult{Handled: true, Repaint: true}
+}
+
 func (state *State) terminalPointer(session *Session, event gfx.PointerEvent) gfx.EventResult {
 	terminal := session.term
 	terminal.screen.SetWordSeparators(state.terminalWordSeparators)
 	selection := &terminal.selection
 	position := state.terminalPositionAt(session, event.X, event.Y)
+	// The mouse belongs to a program that asked for it. A program that tracks
+	// the mouse (herdr, vim, tmux) receives the press first, the right button
+	// included, so its own right-click menu still opens: the terminal's
+	// "Right-click to paste" is a convenience only for a program that leaves
+	// the mouse to the terminal, handled below. Shift keeps the terminal's own
+	// menu one press away in both cases.
 	if result, handled := state.terminalMousePointer(session, event, position); handled {
 		result.Repaint = terminal.links.clear() || result.Repaint
 		return result
 	}
+	// The program left the mouse to the terminal, so this right-click is the
+	// terminal's own action: paste (copying a selection first, following
+	// copy-on-select) when the user chose that.
+	if event.Kind == gfx.PointerDown && event.Button == gfx.PointerButtonSecondary &&
+		state.terminalRightClickPaste && event.Modifiers&gfx.ModifierShift == 0 {
+		terminal.links.clear()
+		return state.pasteFromRightClick(session)
+	}
+	previous := *selection
+	defer func() {
+		if selection.selected != previous.selected || selection.anchor != previous.anchor ||
+			selection.focus != previous.focus || selection.block != previous.block {
+			state.publishTerminalPrimary(terminal)
+		}
+	}()
 	row := terminal.screen.Row(position.Row)
 	if position.Column < len(row.Cells) && row.Cells[position.Column].Attr&term.WideTail != 0 && position.Column > 0 {
 		position.Column--
@@ -464,39 +582,21 @@ func (state *State) terminalPointer(session *Session, event gfx.PointerEvent) gf
 	case gfx.PointerDown:
 		if event.Button == gfx.PointerButtonMiddle {
 			state.terminalMenu.open = false
-			state.pasteIntoTerminal(session)
+			if runtime.GOOS == "linux" {
+				if state.options.PrimarySelection != nil {
+					if value, err := state.options.PrimarySelection(); err == nil {
+						state.pasteTerminalText(session, value)
+					}
+				}
+			} else {
+				state.pasteIntoTerminal(session)
+			}
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 		if event.Button == gfx.PointerButtonSecondary {
-			if state.terminalRightClickPaste && event.Modifiers&gfx.ModifierShift == 0 && terminal.selection.selected {
-				// The Windows Terminal convention. Without copy-on-select the
-				// right-click is the copy: it consumes the selection, and the
-				// next right-click pastes. With copy-on-select the selection is
-				// already on the clipboard, so the right-click pastes at once.
-				state.terminalMenu.open = false
-				text := selection.text(terminal.screen)
-				if !state.terminalCopyOnSelect || text != selection.copied {
-					if err := state.options.SetClipboardText(text); err != nil {
-						// A failed copy keeps the selection and pastes nothing,
-						// so nothing is silently replaced; the status line says why.
-						state.status = err.Error()
-						return gfx.EventResult{Handled: true, Repaint: true}
-					}
-				}
-				selection.clear()
-				if state.terminalCopyOnSelect {
-					state.pasteIntoTerminal(session)
-				}
-				return gfx.EventResult{Handled: true, Repaint: true}
-			}
-			// A program that asked for the mouse already had this press; what
-			// reaches here is the terminal's own. It pastes when the user chose
-			// that, and Shift keeps the menu one press away.
-			if state.terminalRightClickPaste && event.Modifiers&gfx.ModifierShift == 0 {
-				state.terminalMenu.open = false
-				state.pasteIntoTerminal(session)
-				return gfx.EventResult{Handled: true, Repaint: true}
-			}
+			// What reaches here is a Shift+right-click, or the setting off with a
+			// program that leaves the mouse to the terminal: the menu is the
+			// terminal's own.
 			state.openTerminalMenu(session)
 			state.offerActionsAt(session, position)
 			return gfx.EventResult{Handled: true, Repaint: true}
@@ -627,6 +727,9 @@ func (state *State) armSelectionScroll(session *Session, event gfx.PointerEvent,
 	geometry := state.terminalWindowLayout(session.ID)
 	_, rows := session.term.screen.Size()
 	bottom := geometry.top + float32(rows)*state.cellHeight
+	if session.term.unwrapActive() && state.cellWidth > 0 {
+		column = min(geometry.cols-1, max(0, int((event.X-geometry.left)/state.cellWidth)))
+	}
 	edge := selectionEdge{column: column, last: selection.edge.last, stepped: selection.edge.stepped}
 	var distance float32
 	switch {
@@ -667,7 +770,7 @@ func (state *State) stepSelectionScroll(terminal *terminal, now time.Duration) {
 		steps = min(int(elapsed/selectionScrollInterval), selectionScrollMaxSteps)
 		next = edge.last + time.Duration(steps)*selectionScrollInterval
 	}
-	if !terminal.screen.Scroll(edge.direction * edge.lines * steps) {
+	if !terminal.scrollLines(edge.direction * edge.lines * steps) {
 		selection.edge = selectionEdge{}
 		return
 	}
@@ -677,7 +780,15 @@ func (state *State) stepSelectionScroll(terminal *terminal, now time.Duration) {
 		row = rows - 1
 	}
 	selection.edge.last, selection.edge.stepped = next, true
-	selection.extendUnit(terminal.screen, terminal.screen.PointAt(term.Position{Row: row, Column: edge.column}))
+	position := term.Position{Row: row, Column: edge.column}
+	if terminal.unwrapActive() && terminal.sync == nil {
+		cols, rows := terminal.screen.Size()
+		terminal.layoutUnwrapped(cols, rows, terminal.screen.Cursor())
+		position = terminal.unwrapped.position(edge.column, row)
+	}
+	if selection.extendUnit(terminal.screen, terminal.screen.PointAt(position)) {
+		state.publishTerminalPrimary(terminal)
+	}
 }
 
 // pointerCursor is the pointer over the grid. It is text the user selects, so
@@ -791,7 +902,7 @@ func terminalMouseModifiers(modifiers gfx.Modifiers) term.MouseModifiers {
 	if modifiers&gfx.ModifierShift != 0 {
 		result |= term.MouseModifierShift
 	}
-	if modifiers&gfx.ModifierMeta != 0 {
+	if modifiers&gfx.ModifierAlt != 0 {
 		result |= term.MouseModifierMeta
 	}
 	if modifiers&gfx.ModifierControl != 0 {
@@ -818,6 +929,10 @@ func (state *State) terminalPositionAt(session *Session, x, y float32) term.Posi
 	}
 	if state.cellHeight > 0 {
 		row = int(math.Floor(float64((y - geometry.top) / state.cellHeight)))
+	}
+	if terminal.unwrapActive() && terminal.sync == nil {
+		terminal.layoutUnwrapped(cols, rows, terminal.screen.Cursor())
+		return terminal.unwrapped.position(min(cols-1, max(0, column)), min(rows-1, max(0, row)))
 	}
 	return term.Position{
 		Row:    min(max(row, 0), min(geometry.rows, rows)-1),

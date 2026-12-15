@@ -39,6 +39,11 @@ type ToolsMessages struct {
 	HighlightImportAllSkippedFmt string
 	HighlightImportTooLarge      string
 	HighlightImportResultFmt     string
+	HighlightImportInvalidJSON   string
+	HighlightExport              string
+	HighlightExportPickerTitle   string
+	HighlightExportNothing       string
+	HighlightExportResultFmt     string
 	HighlightKindText            string
 	HighlightKindRegex           string
 	HighlightKindTextCase        string
@@ -52,6 +57,7 @@ type ToolsMessages struct {
 	HighlightTurnOnFmt           string
 	HighlightTurnOffFmt          string
 	HighlightHandleFmt           string
+	HighlightPresetPrompt        string
 	HighlightPresetURL           string
 	HighlightPresetError         string
 	HighlightPresetWarning       string
@@ -108,13 +114,12 @@ type ToolsMessages struct {
 	SnippetGroupsDescription  string
 	SnippetGroupCountFmt      string
 	SnippetGroupEmpty         string
-	SnippetGroupRename        string
-	SnippetGroupRenameTitle   string
+	SnippetGroupEdit          string
+	SnippetGroupEditTitle     string
 	SnippetGroupRenameField   string
 	SnippetGroupParentField   string
 	SnippetGroupParentRoot    string
 	SnippetGroupNameHint      string
-	SnippetGroupRenameSave    string
 	SnippetGroupRenameInvalid string
 	SnippetGroupConflict      string
 	SnippetGroupMissing       string
@@ -127,6 +132,7 @@ type ToolsMessages struct {
 	SnippetGroupDeleteConfirm string
 	SnippetGroupsClose        string
 	StatusGroupRenamedFmt     string
+	StatusGroupUpdatedFmt     string
 	StatusGroupDeletedFmt     string
 	StatusGroupPurgedFmt      string
 	SnippetCountFilteredFmt   string
@@ -147,6 +153,7 @@ type ToolsMessages struct {
 	StatusSnippetRemovedFmt   string
 	SnippetAdd                string
 	SnippetEdit               string
+	SnippetCopyContent        string
 	SnippetSend               string
 	SnippetSendCurrent        string
 	SnippetDelete             string
@@ -257,11 +264,16 @@ type ToolsMessages struct {
 	ZoomReset                  string
 	StatusFontSizeFmt          string
 	PaddingRow                 string
+	TerminalBottomRows         string
 	PaddingCompact             string
 	PaddingNormal              string
 	PaddingRoomy               string
 	LineHeightRow              string
 	GutterRow                  string
+	OutputLogTimeRow           string
+	OutputLogTimeDescription   string
+	OutputLogSeconds           string
+	OutputLogMilliseconds      string
 	GutterOff                  string
 	GutterNumbers              string
 	GutterTime                 string
@@ -348,6 +360,21 @@ type ToolsMessages struct {
 	PasswordHintDescription string
 	CloseConfirmRow         string
 
+	// Container default shell setting and context menu custom command dialog.
+	ContainerShellRow               string
+	ContainerShellDescription       string
+	ContainerShellAuto              string
+	ContainerShellCustom            string
+	ContainerShellCustomRow         string
+	ContainerShellCustomDescription string
+	RemoteShellCustom               string
+	RemoteShellCustomTitle          string
+	RemoteShellCustomDescription    string
+	RemoteShellCustomField          string
+	RemoteShellCustomPlaceholder    string
+	RemoteShellCustomSubmit         string
+	RemoteShellCustomInvalid        string
+
 	// Closing a window that still has sessions.
 	CloseWindowConfirmRow string
 
@@ -406,7 +433,6 @@ type ToolsMessages struct {
 
 	// Searching the settings.
 	SearchPlaceholder string
-	SearchTitle       string
 	SearchEmptyFmt    string
 
 	// Importing sessions from other clients.
@@ -433,6 +459,7 @@ type ToolsMessages struct {
 	ImportPickerFmt              string // the client's name
 	ImportFolderPickerFmt        string // the client's name; it keeps sessions in a folder
 	ImportConfigFolderPickerFmt  string // the client's name; it keeps its data in a folder
+	ImportFolderEntryFmt         string // a client's sessions folder, as the chooser's second entry for it
 	ImportCanceled               string
 	ImportFailedFmt              string
 	ImportSummaryFmt             string // hosts, client, duplicates
@@ -491,6 +518,7 @@ type ToolsMessages struct {
 	ProtocolSSH            string
 	ProtocolTelnet         string
 	ProtocolSerial         string
+	ProtocolADB            string
 	ProtocolMosh           string
 	MoshHint               string
 	ErrMoshEncoding        string
@@ -517,11 +545,13 @@ type ToolsMessages struct {
 	FieldLine              string
 	FieldLinePlaceholder   string
 	FieldBaudRates         string
+	FieldCustomBaudRate    string
 	FieldFlow              string
 	FlowNone               string
 	FlowHardware           string
 	FlowSoftware           string
 	FieldBackspace         string
+	FieldEnterKey          string
 	BackspaceDEL           string
 	BackspaceCtrlH         string
 	PortsPicker            string
@@ -530,6 +560,27 @@ type ToolsMessages struct {
 	ErrSerialDevice        string
 	TelnetPlaintext        string
 	SerialOpenedFmt        string
+
+	ADBPreparing string
+
+	ADBDevice            string
+	ADBDevicePlaceholder string
+	ADBDevices           string
+	ADBDetect            string
+	ADBDetecting         string
+	ADBNoDevices         string
+	ADBDiscoveryFailed   string
+	ADBConnectFailedFmt  string
+	ADBInvalid           string
+	ADBNotFound          string
+	ADBDeviceMissingFmt  string
+	ADBDeviceStateFmt    string
+	ADBMirror            string
+	ADBMirrorAuto        string
+	ADBScrcpyNotFound    string
+	ADBMirrorFailed      string
+	ADBMirrorLaunchedFmt string
+	CopyADBSerial        string
 
 	// File transfer over the terminal (ZMODEM).
 	TransferSentFmt               string
@@ -571,6 +622,10 @@ type ToolsMessages struct {
 	FilesParallel                                  string
 	FilesPathInput                                 string
 	FilesPathStyle                                 string
+	FilesLocalDoubleClick                          string
+	FilesOpenInMotty                               string
+	FilesOpenLocally                               string
+	FilesDoubleClickUpload                         string
 	FilesPathDescription                           string
 	FilesPathBreadcrumbs                           string
 	FilesPathLabel                                 string
@@ -652,11 +707,14 @@ type ToolsMessages struct {
 	FilesCustomEditorUnavailable    string
 	TipNewLink                      string
 	LinkTitle                       string
+	LinkSaveAs                      string
 	LinkName                        string
 	LinkTarget                      string
 	LinkErrorName                   string
 	LinkErrorTarget                 string
 	LinkCreatingFmt                 string
+	LinkSaveAsDescription           string
+	LinkErrorSameName               string
 	LinkCreatedFmt                  string
 	LinkBroken                      string
 	Bookmarks                       string
@@ -681,9 +739,12 @@ type ToolsMessages struct {
 	CompressTitle                   string
 	CompressDescriptionFmt          string
 	CompressName                    string
+	CompressFormat                  string
 	CompressConfirm                 string
 	CompressErrorName               string
 	CompressRunningFmt              string
+	CompressProcessedFmt            string
+	CompressReserved                string
 	CompressDoneFmt                 string
 	CompressFailedTitle             string
 	CompressFailedFmt               string
@@ -739,11 +800,16 @@ type ToolsMessages struct {
 	LaunchPasswordWarning           string
 	LaunchFTPUnsupported            string
 	LaunchJMSUnsupportedFmt         string // protocol name
+	GeneralJMSHandler               string
+	GeneralJMSHandlerThisApp        string
+	GeneralJMSHandlerOther          string
+	GeneralJMSHandlerNone           string
+	GeneralJMSHandlerUnknown        string
+	GeneralJMSHandlerErrorFmt       string // error
 	LaunchConnect                   string
 	LaunchXshellFailedFmt           string // base name, error
 	LaunchXshellEmptyFmt            string // base name
-	GeneralLogin                    string
-	GeneralLoginDescription          string
+	GeneralLogin                     string
 	GeneralTrayIcon                  string
 	GeneralTrayIconDescription       string
 	GeneralExplorerMenu              string
@@ -988,6 +1054,10 @@ type ToolsMessages struct {
 	RepofileErrFields               string
 	RepofileErrRepository           string
 	MenuSaveOutput                  string
+	MenuGutterNumbers               string
+	MenuGutterTime                  string
+	MenuWordWrap                    string
+	WordWrapDescription             string
 	MenuEncoding                    string
 	EncodingTipFmt                  string
 	StatusEncodingFmt               string
@@ -1013,6 +1083,8 @@ type ToolsMessages struct {
 	RemoteTabVolumes                string
 	RemoteTabNetworks               string
 	RemoteTabCompose                string
+	RemoteDockerContext             string
+	RemoteDockerContextFmt          string
 	RemoteColConfig                 string
 	RemoteEmptyCompose              string
 	RemoteConfirmDownTitle          string
@@ -1025,6 +1097,10 @@ type ToolsMessages struct {
 	RemoteReniceHigher              string
 	RemoteReniceDoneFmt             string
 	RemoteColSize                   string
+	RemoteColInUse                  string
+	RemoteColUsage                  string
+	RemoteUnused                    string
+	RemoteImageInUseRemove          string
 	RemoteColCreated                string
 	RemoteColSubnet                 string
 	RemoteColDriver                 string
@@ -1114,7 +1190,18 @@ type ToolsMessages struct {
 	RemoteColState                    string
 	RemoteColStatus                   string
 	RemoteColID                       string
+	RemoteContainerPortsTitle         string
+	RemoteContainerNoPorts            string
+	RemoteContainerHostNetwork        string
+	RemoteContainerHostNetworkTip     string
+	RemoteContainerNetworksFmt        string
 	RemoteColContainerMemory          string
+	RemoteColNetwork                  string
+	RemoteColHealth                   string
+	RemoteHealthHealthy               string
+	RemoteHealthUnhealthy             string
+	RemoteHealthStarting              string
+	RemoteHealthNone                  string
 	RemoteRefresh                     string
 	RemoteAutoRefresh                 string
 	RemoteAutoStart                   string
@@ -1157,10 +1244,30 @@ type ToolsMessages struct {
 	RemoteSearchPlaceholder           string
 	RemoteSearchClear                 string
 	RemoteSearchCountFmt              string
+	RemoteStateRunning                string
+	RemoteStatePaused                 string
+	RemoteStateExited                 string
+	RemoteStateCreated                string
+	RemoteStateRestarting             string
+	RemoteStateRemoving               string
+	RemoteStateDead                   string
+	RemoteDurationFmt                 string
+	RemoteDurationAgoFmt              string
+	RemoteDurationJustNow             string
+	RemoteUnitMinutes                 string
+	RemoteUnitHours                   string
+	RemoteUnitDays                    string
+	RemoteUnitWeeks                   string
+	RemoteUnitMonths                  string
+	RemoteUnitYears                   string
+	RemoteStatusExitedFmt             string
+	RemoteStatusNone                  string
 	RemoteSearchLimited               string
 	RemoteEmptyContainers             string
 	RemoteErrUnsupportedFmt           string
 	RemoteErrNoDocker                 string
+	RemoteErrCommandRefused           string
+	RemoteErrMalformed                string
 	RemoteErrFailedFmt                string
 	RemoteSnapshotCollectedFmt        string
 	RemoteSnapshotStaleFmt            string
@@ -1177,6 +1284,73 @@ type ToolsMessages struct {
 	RemoteConfirmRemoveFmt            string
 	RemoteLogsFmt                     string
 	RemoteClose                       string
+	RemoteContainersMenu              string
+	RemoteContainersTitle             string
+	RemoteProcessesMenu               string
+	RemoteProcessesTitle              string
+	RemoteOpenProcessesWindow         string
+	RemoteOpenContainersWindow        string
+	RemoteFilterAll                   string
+	RemoteFilterRunning               string
+	RemoteFilterStopped               string
+	RemoteFilterDangling              string
+	RemoteGroupByCompose              string
+	RemoteFlatList                    string
+	RemoteProcessScopeAll             string
+	RemoteProcessScopeHost            string
+	RemoteProcessScopeContainer       string
+	RemoteColOwner                    string
+	RemoteColPorts                    string
+	RemoteSelectedCountFmt            string
+	RemoteClearSelection              string
+	RemoteSelectAll                   string
+	RemoteBatchDoneFmt                string
+	RemoteBatchSuccessFmt             string
+	RemoteConfirmBatchTitleFmt        string
+	RemoteConfirmBatchDescFmt         string
+	RemotePause                       string
+	RemoteUnpause                     string
+	RemoteForceRemove                 string
+	RemoteRename                      string
+	RemoteRenameTitle                 string
+	RemoteRenameDescription           string
+	RemoteContainerProcesses          string
+	RemoteContainerProcessesLoading   string
+	RemoteContainerProcessesEmpty     string
+	RemoteContainerProcessesNotRun    string
+	RemoteComposeExpandAll            string
+	RemoteComposeCollapseAll          string
+	RemoteComposeViewConfig           string
+	RemoteComposeConfigTitle          string
+	RemoteComposeConfigLoading        string
+	RemoteComposeConfigEmpty          string
+	RemoteComposeConfigTruncated      string
+	RemoteComposeMembersFmt           string
+	RemotePruneDangling               string
+	RemotePruneDanglingFmt            string
+	RemoteConfirmPruneDanglingTitle   string
+	RemoteConfirmPruneDanglingFmt     string
+	RemotePruneDoneFmt                string
+	RemotePruneDoneNoSize             string
+	RemoteNoDanglingImages            string
+	RemoteDiskUsage                   string
+	RemoteDiskUsageTitle              string
+	RemoteDiskUsageHint               string
+	RemoteDiskUsageLoading            string
+	RemotePruneStoppedContainers      string
+	RemotePruneUnusedImages           string
+	RemotePruneUnusedVolumes          string
+	RemotePruneUnusedNetworks         string
+	RemotePruneBuildCache             string
+	RemotePrunePhrase                 string
+	RemotePrunePhraseFieldFmt         string
+	RemotePrunePhraseMismatchFmt      string
+	RemoteImageTag                    string
+	RemoteImageTagTitle               string
+	RemoteImageTagDescription         string
+	RemoteImageHistory                string
+	RemoteImageHistoryTitle           string
+	RemoteImageHistoryLoading         string
 	ExtEditButton                     string
 	ExtEditOpenedFmt                  string
 	ExtEditSentFmt                    string
@@ -1190,6 +1364,7 @@ type ToolsMessages struct {
 	ExtEditConflictTitle              string
 	ExtEditConflictDescriptionFmt     string
 	ExtEditReplace                    string
+	ExtEditReplaceBusy                string
 	HostViewList                      string
 	HostViewGrid                      string
 	HostViewTree                      string
@@ -1201,6 +1376,12 @@ type ToolsMessages struct {
 	HostPrivacyAddress                string
 	HostPrivacyUser                   string
 	HostPrivacyHiddenHost             string
+	HostFields                        string
+	HostFieldAddress                  string
+	HostFieldProtocol                 string
+	HostFieldTags                     string
+	HostFieldNotes                    string
+	HostFieldStatus                   string
 	BgGroup                           string
 	BgRow                             string
 	BgRowNone                         string
@@ -1255,15 +1436,22 @@ type ToolsMessages struct {
 	IdentitiesOnlyNote                string
 	AdvancedSession                   string
 	AdvancedAgents                    string
+	AutoRecord                        string
 	AgentForwardUnavailableFmt        string
 	OTPKeep                           string
 	ErrOTPInvalid                     string
+	AppendTOTP                        string
+	PasswordTOTPInputHint             string
+	ErrPasswordTOTPRequired           string
 	ErrOTPNoVault                     string
 	ErrOTPLocked                      string
 	ErrOTPCheckFmt                    string
 	OTPSavedFmt                       string
 	OTPRemovedFmt                     string
 	AlgoField                         string
+	StartFolders                      string
+	LocalStartFolder                  string
+	RemoteStartFolder                 string
 	AdvancedOptions                   string
 	TransferField                     string
 	TransferAuto                      string
@@ -1346,6 +1534,10 @@ type ToolsMessages struct {
 	FilesDownloadCurrentFmt              string
 	FilesDownloadChoose                  string
 	FilesDownloadAsk                     string
+	FilesReceiveQuiet                    string
+	FilesReceiveQuietDescription         string
+	FilesSZOverwrite                     string
+	FilesSZOverwriteDescription          string
 	FilesDownloadChooseFailed            string
 	FilesDownloadDirectoryInvalidFmt     string
 	FilesDownloadDirectorySavedFmt       string
@@ -1355,7 +1547,15 @@ type ToolsMessages struct {
 	FilesTransferAutoOpen                               string
 	FilesClearCompleted, FilesClearCompletedDescription string
 
-	FilesPanelGroup  string
-	FilesWindowGroup string
-	FilesCommonGroup string
+	FilesPanelGroup                               string
+	FilesDefaultSort, FilesDefaultSortDescription string
+	FilesSortName                                 string
+	FilesSortCreatedDesc                          string
+	FilesSortCreatedAsc                           string
+	FilesSortModifiedDesc                         string
+	FilesSortModifiedAsc                          string
+	FilesSortSizeAsc                              string
+	FilesSortSizeDesc                             string
+	FilesWindowGroup                              string
+	FilesCommonGroup                              string
 }

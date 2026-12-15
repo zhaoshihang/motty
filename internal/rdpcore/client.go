@@ -28,6 +28,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
@@ -35,6 +36,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/big"
 	"net"
 	"strconv"
 	"sync"
@@ -235,9 +237,15 @@ type Client struct {
 	shareID    atomic.Uint32
 	serverCaps uint32 // bitfield of cap types advertised by server (bit N = type N)
 	serverBpp  int    // server's advertised color depth (15, 16, 24, 32)
+	// toggleFlags is which of the client's lock keys are on (pdu.SyncCapsLock and
+	// its kind), reported by every INPUT_SYNCHRONIZE the client sends.
+	toggleFlags atomic.Uint32
 
 	// certErr is why Options.VerifyCertificate refused the server (Motty addition).
 	certErr error
+	// standardSecurity says the last negotiation selected Standard RDP
+	// Security; it is read from other goroutines (StandardSecurity).
+	standardSecurity atomic.Bool
 
 	// redirection is the Server Redirection PDU the connection being
 	// established follows (MS-RDPBCGR 2.2.13.1): read while dialing,
@@ -545,8 +553,10 @@ func (c *Client) connect() error {
 		return err
 	}
 	if c.selectedProtocol == x224.ProtocolRDP && c.opts.Security != SecurityStandard {
-		c.abandonAttempt()
-		return fmt.Errorf("%w: the server only offers standard RDP security, which is not protected against an attacker on the path", ErrNegotiationFailed)
+		if c.opts.Security != SecurityNegotiate || !c.opts.StandardSecurityFallback {
+			c.abandonAttempt()
+			return fmt.Errorf("%w: %w", ErrNegotiationFailed, ErrStandardSecurityOnly)
+		}
 	}
 	if c.selectedProtocol != x224.ProtocolRDP && c.opts.Security == SecurityStandard {
 		c.abandonAttempt()
@@ -815,10 +825,19 @@ func (c *Client) negotiateX224WithFallback() error {
 			attempt{x224.ProtocolSSL | x224.ProtocolHybrid, "TLS+NLA", 0},
 			attempt{x224.ProtocolSSL, "TLS", 0},
 		)
+		// A server set to Standard RDP Security alone may refuse a request for
+		// TLS outright (SSL_NOT_ALLOWED_BY_SERVER) instead of selecting it. A
+		// connection allowed to fall back asks it once more for that layer.
+		if c.opts.StandardSecurityFallback {
+			attempts = append(attempts, attempt{x224.ProtocolRDP, "RDP Security", 0})
+		}
 	}
 
 	var lastErr error
 	for i, a := range attempts {
+		if a.protos == x224.ProtocolRDP && c.opts.Security != SecurityStandard && !errors.Is(lastErr, ErrStandardSecurityOnly) {
+			break // the TLS attempts failed for another reason: report it
+		}
 		if i > 0 {
 			// Reconnect TCP for the retry — server closed the previous socket.
 			c.conn.Close()
@@ -847,6 +866,48 @@ func (c *Client) negotiateX224WithFallback() error {
 			slog.String("tried", a.label), slog.Any("err", err))
 	}
 	return lastErr
+}
+
+// StandardSecurity reports whether the last connection negotiated Standard
+// RDP Security, whose keys come from a server key no certificate authority
+// vouches for. It is safe to call while the client runs.
+func (c *Client) StandardSecurity() bool {
+	return c.standardSecurity.Load()
+}
+
+// verifyStandardSecurityKey hands the RSA key of a server reached by falling
+// back to Standard RDP Security to Options.VerifyCertificate, as PKIX DER, so
+// the caller can pin it as it pins a TLS certificate. A connection that asked
+// for Standard RDP Security itself is not asked about it.
+func (c *Client) verifyStandardSecurityKey(key sec.RSAPublicKey) error {
+	if c.opts.Security == SecurityStandard || c.opts.VerifyCertificate == nil {
+		return nil
+	}
+	// A redirection's target is asked about too: unlike a TLS target, whose
+	// certificate the redirection may name, nothing vouches for its key.
+	der, err := standardSecurityKeyDER(key)
+	if err != nil {
+		return fmt.Errorf("%w: server key: %v", ErrSecurityExchangeFailed, err)
+	}
+	if err := c.opts.VerifyCertificate(der); err != nil {
+		c.certErr = err
+		return fmt.Errorf("%w: %w", ErrCertificateRejected, err)
+	}
+	return nil
+}
+
+// standardSecurityKeyDER encodes a Standard RDP Security server key, whose
+// modulus is little-endian, as a PKIX public key.
+func standardSecurityKeyDER(key sec.RSAPublicKey) ([]byte, error) {
+	modulus := make([]byte, len(key.Modulus))
+	for i, b := range key.Modulus {
+		modulus[len(modulus)-1-i] = b
+	}
+	public := &rsa.PublicKey{N: new(big.Int).SetBytes(modulus), E: int(key.PubExp)}
+	if public.N.Sign() == 0 || public.E == 0 {
+		return nil, errors.New("empty RSA key")
+	}
+	return x509.MarshalPKIXPublicKey(public)
 }
 
 // negotiateX224 performs a single X.224 connection negotiation attempt with
@@ -895,6 +956,11 @@ func (c *Client) negotiateX224(requestedProtos uint32) error {
 	}
 
 	if cc.Type == x224.TypeRDPNegFail {
+		// Both say TLS cannot be had from this server: its administrator chose
+		// the RDP security layer, or it has no certificate to offer.
+		if cc.FailureCode == x224.FailSSLNotAllowedByServer || cc.FailureCode == x224.FailSSLCertNotOnServer {
+			return fmt.Errorf("%w: %s: %w", ErrNegotiationFailed, x224.FailureReason(cc.FailureCode), ErrStandardSecurityOnly)
+		}
 		return fmt.Errorf("%w: %s", ErrNegotiationFailed, x224.FailureReason(cc.FailureCode))
 	}
 	if c.opts.Security == SecurityTLSOnly && cc.SelectedProto != x224.ProtocolSSL {
@@ -902,6 +968,7 @@ func (c *Client) negotiateX224(requestedProtos uint32) error {
 	}
 
 	c.selectedProtocol = cc.SelectedProto
+	c.standardSecurity.Store(cc.SelectedProto == x224.ProtocolRDP)
 	c.extendedClientData = cc.Type == x224.TypeRDPNegRsp && cc.Flags&x224.ExtendedClientDataSupported != 0
 	c.logX224.LogAttrs(context.Background(), slog.LevelDebug, "server selected protocol",
 		slog.String("protocol", x224.ProtocolName(c.selectedProtocol)))
@@ -1835,6 +1902,13 @@ func (c *Client) securityExchange() error {
 		return fmt.Errorf("%w: %v", ErrSecurityExchangeFailed, err)
 	}
 
+	// A connection that fell back to this layer has the server's key as its
+	// only identity: it is checked before the client random, and the
+	// credentials after it, are sent.
+	if err := c.verifyStandardSecurityKey(blob.Certificate.PublicKey); err != nil {
+		return err
+	}
+
 	// RSA encrypt the client random with the server's public key
 	encryptedRandom := sec.RSAEncrypt(c.clientRandom[:], &blob.Certificate.PublicKey)
 
@@ -1982,6 +2056,7 @@ func (c *Client) readDecryptedPDU() (channelID uint16, payload []byte, err error
 // readLicensingPDU reads an MCS Send Data Indication, validates the channel
 // and SEC_LICENSE_PKT flag, and returns the licensing preamble and body data.
 func (c *Client) readLicensingPDU() (lic.Preamble, []byte, error) {
+	earlySessionInfo := 0
 	for {
 		channelID, userData, err := c.readLicensingDataPDU()
 		if err != nil {
@@ -2036,6 +2111,18 @@ func (c *Client) readLicensingPDU() (lic.Preamble, []byte, error) {
 		}
 
 		if hdr.Flags&sec.LicensePkt == 0 {
+			// Some Standard RDP peers send Save Session Info before licensing.
+			// Consume only that notification and still require the license PDU.
+			if hdr.Flags == sec.Encrypt && c.crypto != nil {
+				if earlySessionInfo >= 8 {
+					return lic.Preamble{}, nil, fmt.Errorf("%w: too many early session notifications", ErrLicensingFailed)
+				}
+				if err := c.processEarlyLicensingSessionInfo(licData); err != nil {
+					return lic.Preamble{}, nil, fmt.Errorf("%w: expected SEC_LICENSE_PKT flag, got 0x%04X (%v)", ErrLicensingFailed, hdr.Flags, err)
+				}
+				earlySessionInfo++
+				continue
+			}
 			return lic.Preamble{}, nil, fmt.Errorf("%w: expected SEC_LICENSE_PKT flag, got 0x%04X",
 				ErrLicensingFailed, hdr.Flags)
 		}
@@ -2054,6 +2141,32 @@ func (c *Client) readLicensingPDU() (lic.Preamble, []byte, error) {
 
 		return preamble, body, nil
 	}
+}
+
+func (c *Client) processEarlyLicensingSessionInfo(encrypted []byte) error {
+	data, err := c.crypto.Decrypt(encrypted)
+	if err != nil {
+		return errors.New("invalid encrypted message")
+	}
+	share, body, err := pdu.DecodeShareControlHeader(c.logPdu, data)
+	if err != nil || int(share.TotalLength) != len(data) {
+		return errors.New("invalid share header")
+	}
+	if share.PDUType != pdu.TypeData {
+		return fmt.Errorf("share type 0x%02X", share.PDUType)
+	}
+	header, payload, err := pdu.DecodeShareDataHeader(c.logPdu, body)
+	if err != nil {
+		return errors.New("invalid data header")
+	}
+	if header.PDUType2 != pdu.PDUType2SaveSessionInfo {
+		return fmt.Errorf("data type 0x%02X", header.PDUType2)
+	}
+	if header.CompressedType&mppc.FlagCompressed != 0 || len(payload) < 4 || binary.LittleEndian.Uint32(payload) > 3 {
+		return errors.New("unsupported or truncated session info")
+	}
+	c.handleSaveSessionInfo(payload)
+	return nil
 }
 
 // isShareRedirectionPDU reports whether userData begins with a Share Control
@@ -2834,6 +2947,7 @@ func (c *Client) resetForReconnect() {
 	c.writeMu.Unlock()
 
 	c.selectedProtocol = 0
+	c.standardSecurity.Store(false)
 	c.tlsMinVersion = 0
 	c.tlsMaxVersion = 0
 	c.tlsHello = helloGo
@@ -3374,16 +3488,33 @@ func (c *Client) handleReactivation() {
 // This notifies the server of the client's toggle key state (numlock, capslock, etc.)
 // (MS-RDPBCGR 2.2.8.1.1.3.1.1).
 func (c *Client) sendInputSynchronize() {
-	// Build: eventTime(4) + messageType(2) + pad(2) + toggleFlags(4)
-	var event [12]byte
-	// messageType=0 (INPUT_SYNCHRONIZE), all other fields 0
-	var payload [pdu.InputPDUHeaderSize + 12]byte
-	binary.LittleEndian.PutUint16(payload[0:2], 1) // numEvents
-	copy(payload[pdu.InputPDUHeaderSize:], event[:])
+	// eventTime(4) + messageType(2) + pad(2) + toggleFlags(4)
+	var buf [pdu.InputPDUHeaderSize + pdu.SynchronizeEventSize]byte
+	payload := pdu.AppendInputPDUHeader(buf[:0], 1) // numEvents
+	payload = pdu.AppendSynchronizeEvent(payload, c.toggleFlags.Load())
 
-	if err := c.sendDataPDU(pdu.PDUType2Input, payload[:]); err != nil {
+	if err := c.sendDataPDU(pdu.PDUType2Input, payload); err != nil {
 		c.log.LogAttrs(context.Background(), slog.LevelWarn, "failed to send input synchronize", slog.Any("err", err))
 	}
+}
+
+// SetToggleFlags records which of the client's lock keys are on (pdu.SyncCapsLock
+// and its kind). Every INPUT_SYNCHRONIZE reports it from then on: the one
+// finalization sends, and the one a reactivation or a reconnection sends again.
+// A caller sets it before connecting, so the server is never told that Caps Lock
+// is off while this keyboard types capitals.
+func (c *Client) SetToggleFlags(flags uint32) { c.toggleFlags.Store(flags) }
+
+// SynchronizeInput tells the server the recorded lock-key state now, for a
+// keyboard that changed while the server could not see it: the window regained
+// focus after another application toggled a lock key. The server applies what it
+// is told, so this is what keeps both keyboards typing the same case.
+func (c *Client) SynchronizeInput() error {
+	if c.State() != StateConnected {
+		return ErrNotConnected
+	}
+	c.sendInputSynchronize()
+	return nil
 }
 
 // handleUpdatePDU dispatches slow-path update PDU subtypes (bitmap, palette, etc.).
@@ -3737,6 +3868,14 @@ func (c *Client) executeOrder(state *orders.DecoderState, ord *orders.Order) {
 	var pixels []byte
 	var x, y, w, h int
 
+	// Framebuffer size for clamping glyph opaque rectangles ("erase to the end
+	// of the line" carries a literal 0x7FFE width). Zero means "unknown", which
+	// the renderer treats as a large cap.
+	fbW, fbH := 0, 0
+	if c.framebuf != nil {
+		fbW, fbH = c.framebuf.Width, c.framebuf.Height
+	}
+
 	switch ord.Type {
 	case orders.OrderGlyphIndex:
 		pixels, x, y, w, h, c.glyphRenderBuf = orders.RenderGlyphIndex(
@@ -3751,7 +3890,7 @@ func (c *Client) executeOrder(state *orders.DecoderState, ord *orders.Order) {
 		}
 	case orders.OrderFastIndex:
 		pixels, x, y, w, h, c.glyphRenderBuf = orders.RenderFastIndex(
-			c.glyphRenderBuf, &state.FastIndex, &c.glyphCache, c.serverBpp, c.palette())
+			c.glyphRenderBuf, &state.FastIndex, &c.glyphCache, c.serverBpp, c.palette(), fbW, fbH)
 		if pixels == nil && c.framebuf != nil {
 			x, y, w, h = orders.RenderFastIndexFB(
 				c.framebuf.Pixels, c.framebuf.Width, c.framebuf.Height,
@@ -3761,7 +3900,7 @@ func (c *Client) executeOrder(state *orders.DecoderState, ord *orders.Order) {
 		}
 	case orders.OrderFastGlyph:
 		pixels, x, y, w, h, c.glyphRenderBuf = orders.RenderFastGlyph(
-			c.glyphRenderBuf, &state.FastGlyph, &c.glyphCache, c.serverBpp, c.palette())
+			c.glyphRenderBuf, &state.FastGlyph, &c.glyphCache, c.serverBpp, c.palette(), fbW, fbH)
 		if pixels == nil && c.framebuf != nil {
 			x, y, w, h = orders.RenderFastGlyphFB(
 				c.framebuf.Pixels, c.framebuf.Width, c.framebuf.Height,
@@ -4373,11 +4512,15 @@ func (c *Client) executeScrBlt(s *orders.ScrBltState) {
 			slog.Int("dx", nx), slog.Int("dy", ny), slog.Int("w", nw), slog.Int("h", nh),
 			slog.Int("sx", srcX0), slog.Int("sy", srcY0), slog.Int("rop", int(s.Rop)))
 
-		// SRCCOPY fast path — CopyRect handles overlap via scratch buffer
-		c.scrBltBuf = c.framebuf.CopyRect(
+		// SRCCOPY: CopyRect clips both rectangles as one and reports the region
+		// it wrote, which is the part of the desktop that changed.
+		c.scrBltBuf, nx, ny, nw, nh = c.framebuf.CopyRect(
 			nx, ny,
 			srcX0, srcY0,
 			nw, nh, c.scrBltBuf)
+		if nw <= 0 || nh <= 0 {
+			return
+		}
 
 		if fn := c.loadOnBitmap(); fn != nil {
 			fn(&BitmapUpdate{

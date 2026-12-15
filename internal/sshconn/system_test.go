@@ -110,6 +110,7 @@ func TestStandardImplementation(t *testing.T) {
 		"SSH-2.0-Tailscale":                      true,
 		"SSH-2.0-OrbStack":                       true,
 		"SSH-2.0-BHostSSH_7.0":                   false,
+		"SSH-2.0-OsmSSH":                         false,
 		"SSH-2.0-SSHD_0.7.6":                     false,
 		"SSH-2.0-Erlang":                         false,
 		"SSH-2.0-Cisco-1.25":                     false,
@@ -121,12 +122,32 @@ func TestStandardImplementation(t *testing.T) {
 	}
 }
 
+func TestPtyShellImplementation(t *testing.T) {
+	for banner, want := range map[string]bool{
+		"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13": true,
+		"SSH-2.0-OsmSSH":                         true,
+		"SSH-2.0-OsmSSH_1.2":                     true,
+		"SSH-2.0-Go":                             false,
+		"SSH-2.0-JumpServer":                     false,
+		"SSH-2.0-BHostSSH_7.0":                   false,
+		"SSH-2.0-Cisco-1.25":                     false,
+		"SSH-2.0-Erlang":                         false,
+		"SSH-2.0-CustomOsmSSH":                   false,
+		"":                                       false,
+	} {
+		if got := ptyShellImplementation(banner); got != want {
+			t.Errorf("ptyShellImplementation(%q) = %v, want %v", banner, got, want)
+		}
+	}
+}
+
 func TestDeviceBanner(t *testing.T) {
 	for banner, want := range map[string]bool{
 		"SSH-2.0-HUAWEI-1.5":                     true,
 		"SSH-2.0-Cisco-1.25":                     true,
 		"SSH-1.99-Cisco-1.25":                    true,
 		"SSH-2.0-Comware-7.1.064":                true,
+		"SSH-2.0-H3C-Comware-7.1.064":            true,
 		"SSH-2.0-ROSSSH":                         true,
 		"SSH-2.0-RGOS_SSH":                       true,
 		"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13": false,
@@ -136,8 +157,64 @@ func TestDeviceBanner(t *testing.T) {
 		"SSH-2.0--":                              false,
 		"":                                       false,
 	} {
-		if got := deviceBanner(banner); got != want {
-			t.Errorf("deviceBanner(%q) = %v, want %v", banner, got, want)
+		if got := DeviceBanner(banner); got != want {
+			t.Errorf("DeviceBanner(%q) = %v, want %v", banner, got, want)
+		}
+	}
+}
+
+func TestDeviceSoftware(t *testing.T) {
+	for banner, want := range map[string]string{
+		"SSH-2.0-HUAWEI-1.5":                     "HUAWEI",
+		"SSH-2.0-Cisco-1.25":                     "Cisco",
+		"SSH-2.0-Comware-7.1.064":                "Comware",
+		"SSH-2.0-H3C-Comware-7.1.064":            "H3C",
+		"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13": "OpenSSH",
+		"SSH-2.0-GopE2E":                         "GopE2E",
+		"":                                       "",
+	} {
+		if got, _ := DeviceSoftware(banner); got != want {
+			t.Errorf("DeviceSoftware(%q) = %q, want %q", banner, got, want)
+		}
+	}
+}
+
+func TestInteractiveOnlyAndGatewayBanners(t *testing.T) {
+	for banner, want := range map[string]bool{
+		"SSH-2.0-BHostSSH_7.0":                   true,
+		"SSH-2.0-TERM-SSHD":                      true,
+		"SSH-2.0-CLOUDBILITY-4.14":               true,
+		"SSH-2.0-CloudLinker_1.0":                true,
+		"SSH-2.0-Cisco-1.25":                     true,
+		"SSH-2.0-H3C-Comware-7.1.064":            true,
+		"SSH-2.0-Go":                             false,
+		"SSH-2.0-JumpServer":                     false,
+		"SSH-2.0-OsmSSH":                         false,
+		"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13": false,
+		"SSH-2.0-Test":                           false,
+		"":                                       false,
+	} {
+		if got := InteractiveOnlyBanner(banner); got != want {
+			t.Errorf("InteractiveOnlyBanner(%q) = %v, want %v", banner, got, want)
+		}
+	}
+
+	for banner, want := range map[string]bool{
+		"SSH-2.0-Go":                             true,
+		"SSH-2.0-JumpServer":                     true,
+		"SSH-2.0-KoKo_3.10.2":                    true,
+		"SSH-2.0-Teleport":                       true,
+		"SSH-2.0-Warpgate_0.10":                  true,
+		"SSH-2.0-OsmSSH":                         true,
+		"SSH-2.0-OsmSSH_1.2":                     true,
+		"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13": false,
+		"SSH-2.0-dropbear_2022.83":               false,
+		"SSH-2.0-GopTest":                        false,
+		"SSH-2.0-Test":                           false,
+		"":                                       false,
+	} {
+		if got := GatewayBanner(banner); got != want {
+			t.Errorf("GatewayBanner(%q) = %v, want %v", banner, got, want)
 		}
 	}
 }

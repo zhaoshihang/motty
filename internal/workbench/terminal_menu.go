@@ -32,6 +32,10 @@ var (
 	hitTerminalMenuSearch  = tree.ID(terminalMenuHits, "terminal-menu-search")
 	hitTerminalMenuHistory = tree.ID(terminalMenuHits, "terminal-menu-history")
 	hitTerminalMenuRename  = tree.ID(terminalMenuHits, "terminal-menu-rename")
+	// hits of the gutter the terminal paints beside its columns.
+	hitTerminalMenuGutterNumbers = tree.ID(terminalMenuHits, "terminal-menu-gutter-numbers")
+	hitTerminalMenuGutterTime    = tree.ID(terminalMenuHits, "terminal-menu-gutter-time")
+	hitTerminalMenuWordWrap      = tree.ID(terminalMenuHits, "terminal-menu-word-wrap")
 )
 
 // maxMenuActions bounds what the menu offers for the text under the pointer.
@@ -343,7 +347,7 @@ func (state *State) terminalMenuSplits(session *Session) bool {
 	return ok && len(state.deck.Panes(workspaceID, nil)) > 1
 }
 
-func (state *State) declareTerminalMenu(c ui.C) {
+func (state *State) declareTerminalMenu() {
 	if !state.terminalMenu.open {
 		return
 	}
@@ -366,7 +370,7 @@ func (state *State) declareTerminalMenu(c ui.C) {
 	rows.add(components.ContextMenuItem{ID: hitTerminalMenuCopy, Label: messages.MenuCopy, Mnemonic: "C", Icon: icon(iconCopy), Disabled: !hasSelection})
 	rows.chord(chord(shortcutCopy))
 	rows.add(components.ContextMenuItem{ID: hitTerminalMenuPaste, Label: messages.MenuPaste, Icon: icon(iconPaste), Disabled: !live})
-	rows.chord(chord(shortcutPaste))
+	rows.chord(state.terminalPasteChord())
 	rows.add(components.ContextMenuItem{ID: hitTerminalMenuPasteSelection, Label: messages.MenuPasteSelection, Mnemonic: "E", Icon: icon(iconPaste), Disabled: !live || !hasSelection})
 	rows.add(components.ContextMenuItem{ID: hitTerminalMenuSelectAll, Label: messages.MenuSelectAll, Icon: icon(iconSelectAll)})
 	rows.chord(chord(shortcutSelectAll))
@@ -379,12 +383,20 @@ func (state *State) declareTerminalMenu(c ui.C) {
 		logLabel = messages.MenuOutputLogStop
 	}
 	rows.add(components.ContextMenuItem{ID: hitTerminalMenuLog, Label: logLabel, Icon: icon(iconFilePen), Disabled: !live})
+	rows.add(components.ContextMenuItem{
+		ID: hitTerminalMenuWordWrap, Label: messages.Tools.MenuWordWrap, Icon: icon(iconWrapText), Kind: components.ContextMenuCheckbox,
+		Checked: !session.term.unwrapped.enabled, Disabled: session.term.programOwnsGrid(),
+	})
+	// The gutter beside the columns is one window-wide choice, so its two halves
+	// are checkboxes that keep whatever the other half asks for.
+	rows.add(components.ContextMenuItem{ID: hitTerminalMenuGutterNumbers, Label: messages.Tools.MenuGutterNumbers, Icon: icon(iconListTree), Kind: components.ContextMenuCheckbox, Checked: state.terminalGutter.numbers()})
+	rows.add(components.ContextMenuItem{ID: hitTerminalMenuGutterTime, Label: messages.Tools.MenuGutterTime, Icon: icon(iconClock), Kind: components.ContextMenuCheckbox, Checked: state.terminalGutter.times()})
 	if state.sessionSupportsEncoding(session) {
 		rows.addSubmenu(components.ContextMenuItem{
 			Label: state.encodingToolHint(session),
 			Icon:  icon(iconTerminalEncoding),
 		}, func(sub *ui.MenuItems) {
-			state.declareEncodingSubmenu(c, sub, session)
+			state.declareEncodingSubmenu(sub, session)
 		})
 	}
 	rows.separate()
@@ -392,15 +404,18 @@ func (state *State) declareTerminalMenu(c ui.C) {
 	rows.chord(chord(shortcutPaneSplitHorizontal))
 	rows.add(components.ContextMenuItem{ID: hitTerminalMenuSplitDown, Label: messages.PaneSplitVertical, Icon: icon(iconRows2)})
 	rows.chord(chord(shortcutPaneSplitVertical))
-	rows.addSubmenu(components.ContextMenuItem{Label: messages.PaneSplitOtherHost, Icon: icon(iconColumns2)}, func(sub *ui.MenuItems) {
-		sub.RowHeight(contextMenuRow)
-		if sub.Item(messages.PaneSplitHorizontal).Icon(icon(iconColumns2)).Clicked() {
-			c.After(func() { state.splitToOtherHost(layoutcore.Horizontal) })
-		}
-		if sub.Item(messages.PaneSplitVertical).Icon(icon(iconRows2)).Clicked() {
-			c.After(func() { state.splitToOtherHost(layoutcore.Vertical) })
-		}
-	})
+	// The terminal-only window has no host management to pick another host from.
+	if !state.terminalOnly {
+		rows.addSubmenu(components.ContextMenuItem{Label: messages.PaneSplitOtherHost, Icon: icon(iconColumns2)}, func(sub *ui.MenuItems) {
+			sub.RowHeight(contextMenuRow)
+			if sub.Item(messages.PaneSplitHorizontal).Icon(icon(iconColumns2)).Clicked() {
+				ui.After(func() { state.splitToOtherHost(layoutcore.Horizontal) })
+			}
+			if sub.Item(messages.PaneSplitVertical).Icon(icon(iconRows2)).Clicked() {
+				ui.After(func() { state.splitToOtherHost(layoutcore.Vertical) })
+			}
+		})
+	}
 	// A tab of one pane closes as a tab, which this menu does not offer: closing
 	// its only pane would look like the same thing under a narrower name.
 	if state.terminalMenuSplits(session) {
@@ -415,7 +430,7 @@ func (state *State) declareTerminalMenu(c ui.C) {
 	rows.chord(chord(shortcutTerminalFolder))
 	// The terminal-only window has no files panel.
 	if !state.terminalOnly {
-		rows.add(components.ContextMenuItem{ID: hitTerminalMenuFiles, Label: messages.SFTPFiles, Icon: icon(iconFolderOpen), Kind: components.ContextMenuCheckbox, Checked: state.filesPanelShown(), Disabled: !session.isLocal() && (session.conn == nil || !session.hasServer())})
+		rows.add(components.ContextMenuItem{ID: hitTerminalMenuFiles, Label: messages.SFTPFiles, Icon: icon(iconFolderOpen), Kind: components.ContextMenuCheckbox, Checked: state.filesPanelShown(), Disabled: !session.isLocal() && (session.conn == nil || !session.canBrowseFiles())})
 	}
 	rows.add(components.ContextMenuItem{ID: hitTerminalMenuTransfer, Label: messages.Tools.XYMenu, Icon: icon(iconTransfer), Disabled: !live || session.transferBusy()})
 	rows.separate()
@@ -428,7 +443,8 @@ func (state *State) declareTerminalMenu(c ui.C) {
 		rows.add(components.ContextMenuItem{ID: hitTerminalMenuStats, Label: messages.MenuResourceMonitor, Icon: icon(iconGauge), Kind: components.ContextMenuCheckbox, Checked: session.stats != nil})
 	}
 	if state.remoteToolsOffered(session) {
-		rows.add(components.ContextMenuItem{ID: hitTerminalMenuTools, Label: messages.Tools.RemoteMenu, Icon: icon(iconProcess)})
+		rows.add(components.ContextMenuItem{ID: hitTerminalMenuTools, Label: messages.Tools.RemoteContainersMenu, Icon: icon(iconDocker)})
+		rows.add(components.ContextMenuItem{ID: hitTerminalMenuProcesses, Label: messages.Tools.RemoteProcessesMenu, Icon: icon(iconProcess)})
 	}
 	reconnect, restart, disconnect := state.canReconnect(session), state.canReconnectLive(session), state.canDisconnect(session)
 	if reconnect || restart || disconnect {
@@ -444,7 +460,7 @@ func (state *State) declareTerminalMenu(c ui.C) {
 		rows.add(components.ContextMenuItem{ID: hitTerminalMenuDisconnect, Label: messages.MenuDisconnect, Icon: icon(iconPlug)})
 	}
 
-	state.declareRowsMenu(c, &state.terminalMenu.open, state.terminalMenu.at, hitTerminalMenuDismiss, &rows, state.chooseTerminalMenu)
+	state.declareRowsMenu(&state.terminalMenu.open, state.terminalMenu.at, hitTerminalMenuDismiss, &rows, state.chooseTerminalMenu)
 }
 
 // actionIcon is the icon of the menu row of a detected action.
@@ -500,6 +516,12 @@ func (state *State) chooseTerminalMenu(id gfx.ID) {
 		state.saveTerminalOutput(session)
 	case hitTerminalMenuLog:
 		state.toggleTerminalOutputLog(session)
+	case hitTerminalMenuWordWrap:
+		state.toggleTerminalWordWrap()
+	case hitTerminalMenuGutterNumbers:
+		state.toggleTerminalGutterNumbers()
+	case hitTerminalMenuGutterTime:
+		state.toggleTerminalGutterTime()
 	case hitTerminalMenuSearch:
 		state.searchSelection(session)
 	case hitTerminalMenuHistory:
@@ -525,7 +547,9 @@ func (state *State) chooseTerminalMenu(id gfx.ID) {
 	case hitTerminalMenuTransfer:
 		state.openXYSetup(session)
 	case hitTerminalMenuTools:
-		state.openToolsWindow(session)
+		state.openContainerToolsWindow(session)
+	case hitTerminalMenuProcesses:
+		state.openProcessToolsWindow(session)
 	case hitTerminalMenuStats:
 		state.Click(hitRemoteStats)
 	case hitTerminalMenuReconnect:

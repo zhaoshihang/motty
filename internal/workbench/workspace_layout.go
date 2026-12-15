@@ -42,28 +42,28 @@ func (state *State) Panes(dst []Pane) []Pane {
 	if layout == nil || layout.Root() == 0 {
 		return dst
 	}
-	start := len(dst)
-	dst = state.appendWorkspacePanes(dst, workspaceID, layout, layout.Root(), FractionBounds{Width: 1, Height: 1})
-	if state.workspaceSinglePaneView(workspaceID) {
-		// One pane shows at a time, filling the area; the rest keep their place
-		// in reading order with nothing to draw.
-		for index := start; index < len(dst); index++ {
-			dst[index].Bounds = FractionBounds{}
-			if dst[index].Active {
-				dst[index].Bounds = FractionBounds{Width: 1, Height: 1}
-			}
-		}
-	}
-	return dst
+	// Keep every leaf in reading order. Only the visible subtree starts
+	// with non-empty bounds, so other tabs have no paint or hit targets.
+	root := state.workspaceViewRoot(workspaceID, layout, state.deck.ActivePane(workspaceID))
+	return state.appendWorkspacePanes(dst, workspaceID, layout, layout.Root(), root, FractionBounds{})
 }
 
-// PaneSplits appends active-workspace divider targets in deterministic order.
+// workspaceViewRoot is the subtree that fills the content area for a pane.
+func (state *State) workspaceViewRoot(id layoutcore.WorkspaceID, layout *layoutcore.Layout, pane layoutcore.PaneID) layoutcore.NodeID {
+	if state.workspaceTabbed(id) {
+		return layout.TabRoot(layoutcore.SessionID(pane))
+	}
+	return layout.Root()
+}
+
+// PaneSplits appends the dividers of the visible subtree in visual order.
 func (state *State) PaneSplits(dst []PaneSplit) []PaneSplit {
 	workspaceID, layout := state.activeWorkspaceLayout()
-	if layout == nil || layout.Root() == 0 || state.workspaceSinglePaneView(workspaceID) {
+	if layout == nil || layout.Root() == 0 || state.deck.PaneMaximized(workspaceID) {
 		return dst
 	}
-	return state.appendWorkspaceSplits(dst, layout, layout.Root(), FractionBounds{Width: 1, Height: 1})
+	root := state.workspaceViewRoot(workspaceID, layout, state.deck.ActivePane(workspaceID))
+	return state.appendWorkspaceSplits(dst, layout, root, FractionBounds{Width: 1, Height: 1})
 }
 
 // SplitPane moves an existing session pane beside another existing session.
@@ -224,6 +224,7 @@ func (state *State) restoreAfterHostDialog() {
 
 func (state *State) activatePane(workspaceID layoutcore.WorkspaceID, paneID layoutcore.PaneID) bool {
 	previous := state.deck.ActivePane(workspaceID)
+	previousSession := state.activeSessionID
 	if !state.deck.ActivatePane(workspaceID, paneID) {
 		return false
 	}
@@ -242,10 +243,12 @@ func (state *State) activatePane(workspaceID layoutcore.WorkspaceID, paneID layo
 		state.fitWorkspaceTerminals(workspaceID)
 		state.fitSFTP(state.viewport)
 	}
+	state.refreshActivatedFiles(previousSession)
 	return true
 }
 
 func (state *State) activateWorkspace(id layoutcore.WorkspaceID) bool {
+	previousSession := state.activeSessionID
 	if !state.deck.ActivateWorkspace(id) {
 		return false
 	}
@@ -259,6 +262,7 @@ func (state *State) activateWorkspace(id layoutcore.WorkspaceID) bool {
 		state.fitWorkspaceTerminals(id)
 		state.fitSFTP(state.viewport)
 	}
+	state.refreshActivatedFiles(previousSession)
 	state.requestActiveWorkspaceFocus()
 	return true
 }
@@ -333,14 +337,16 @@ func (state *State) syncActiveSession() {
 	pane, ok := state.deck.Pane(workspaceID, paneID)
 	if !ok {
 		state.activeSessionID = 0
+		state.syncTerminalFocus()
 		return
 	}
 	previous := state.activeSessionID
 	state.activeSessionID = uint32(pane.SessionID)
 	state.ensureContextSFTP()
 	if previous != state.activeSessionID {
-		state.syncMux()
+		state.muxTerminalSwitched()
 	}
+	state.syncTerminalFocus()
 }
 
 // syncCachedWorkspacePane keeps the tab strip's workspace snapshots aligned
@@ -383,6 +389,47 @@ func (state *State) refreshReturnedLocalFiles() {
 	}
 	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok && session.files != nil && session.files.local {
 		_ = state.refreshLocalDirectory(session.files)
+	}
+}
+
+// refreshActivatedFiles re-reads the folder of the files panel that starts
+// following another terminal, as a tab or pane switch brings it back on
+// screen. The panel was hidden while the other terminal was in front, so the
+// rows it kept may name files the server, or this computer, no longer has. As
+// on window activation, the shown rows, the selection and the scroll position
+// stay until the newer listing lands. A switch that leaves the same terminal in
+// front refreshes nothing, and so does one that lands on another page or on a
+// panel an interaction owns.
+func (state *State) refreshActivatedFiles(previousSession uint32) {
+	if state.activeSection != sectionTerminal || state.modal != modalNone {
+		return
+	}
+	if previousSession == state.activeSessionID {
+		return
+	}
+	context, ok := state.deck.Context(state.deck.ActiveWorkspace())
+	if !ok || !context.Open || context.Kind != layoutcore.ContextSFTP {
+		return
+	}
+	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok {
+		state.refreshShownFiles(session)
+	}
+}
+
+// refreshShownFiles reads again the side of the docked panel that is on screen.
+func (state *State) refreshShownFiles(session *Session) {
+	view := session.files
+	if view == nil {
+		return
+	}
+	if view.local {
+		if state.canRefreshShownLocalFiles(session, view) {
+			_ = state.refreshLocalDirectory(view)
+		}
+		return
+	}
+	if state.canRefreshDockedSFTPView(session, view) {
+		state.refreshSFTPDirectory(view, view.path)
 	}
 }
 
@@ -460,22 +507,32 @@ func (state *State) ensureWorkspaceDeck() {
 	state.syncActiveSession()
 }
 
-func (state *State) appendWorkspacePanes(dst []Pane, workspaceID layoutcore.WorkspaceID, layout *layoutcore.Layout, id layoutcore.NodeID, bounds FractionBounds) []Pane {
+func (state *State) appendWorkspacePanes(dst []Pane, workspaceID layoutcore.WorkspaceID, layout *layoutcore.Layout, id, visible layoutcore.NodeID, bounds FractionBounds) []Pane {
 	node, ok := layout.Node(id)
 	if !ok {
 		return dst
 	}
+	if id == visible {
+		bounds = FractionBounds{Width: 1, Height: 1}
+	}
 	if node.Kind == layoutcore.KindLeaf {
 		paneID := layoutcore.PaneID(node.Session)
 		pane, _ := state.deck.Pane(workspaceID, paneID)
+		active := paneID == state.deck.ActivePane(workspaceID)
+		if state.deck.PaneMaximized(workspaceID) {
+			bounds = FractionBounds{}
+			if active {
+				bounds = FractionBounds{Width: 1, Height: 1}
+			}
+		}
 		return append(dst, Pane{
 			ID: paneID, SessionID: uint32(pane.SessionID), Bounds: bounds,
-			Active: paneID == state.deck.ActivePane(workspaceID),
+			Active: active,
 		})
 	}
 	first, second := splitFractionBounds(bounds, node.Axis, node.Ratio)
-	dst = state.appendWorkspacePanes(dst, workspaceID, layout, node.First, first)
-	return state.appendWorkspacePanes(dst, workspaceID, layout, node.Second, second)
+	dst = state.appendWorkspacePanes(dst, workspaceID, layout, node.First, visible, first)
+	return state.appendWorkspacePanes(dst, workspaceID, layout, node.Second, visible, second)
 }
 
 func (state *State) appendWorkspaceSplits(dst []PaneSplit, layout *layoutcore.Layout, id layoutcore.NodeID, bounds FractionBounds) []PaneSplit {
@@ -581,7 +638,7 @@ func (state *State) restoreWorkspaceDeck(saved *layoutcore.DeckDTO, sourceSessio
 				pane.SessionID = layoutcore.SessionID(sourceSessions[index])
 			}
 		}
-		if deck, err := layoutcore.RestoreDeck(dto); err == nil {
+		if deck, err := layoutcore.RestoreDeckLimit(dto, state.workspacePanes()); err == nil {
 			state.deck = deck
 			for _, workspace := range state.deck.Workspaces(nil) {
 				panes := state.deck.Panes(workspace.ID, nil)
@@ -598,5 +655,6 @@ func (state *State) restoreWorkspaceDeck(saved *layoutcore.DeckDTO, sourceSessio
 		}
 	}
 	state.deck = layoutcore.Deck{}
+	state.deck.SetPaneLimit(state.workspacePanes())
 	state.ensureWorkspaceDeck()
 }

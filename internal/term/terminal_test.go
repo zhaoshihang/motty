@@ -64,6 +64,34 @@ func TestAutowrapIsDelayedUntilTheNextCharacter(t *testing.T) {
 	}
 }
 
+// Filling a row leaves the cursor in its last column with the wrap pending.
+// Erasing, inserting or deleting cells there clears the pending wrap, as in
+// xterm, so the next character is written in that column instead of opening
+// a new row.
+func TestEditingTheRowClearsAPendingWrap(t *testing.T) {
+	for _, test := range []struct{ sequence, want string }{
+		{"\x1b[K", "abcdX"},
+		{"\x1b[1K", "    X"},
+		{"\x1b[2K", "    X"},
+		{"\x1b[?K", "abcdX"},
+		{"\x1b[J", "abcdX"},
+		{"\x1b[1J", "    X"},
+		{"\x1b[2J", "    X"},
+		{"\x1b[X", "abcdX"},
+		{"\x1b[@", "abcdX"},
+		{"\x1b[P", "abcdX"},
+	} {
+		term := newTerm(5, 3)
+		feed(term, "abcde"+test.sequence+"X")
+		if got := term.Text(); got != test.want {
+			t.Errorf("%q: screen =\n%s\nwant\n%s", test.sequence, visible(got), visible(test.want))
+		}
+		if c := term.Cursor(); c.X != 4 || c.Y != 0 {
+			t.Errorf("%q: cursor = (%d,%d), want (4,0)", test.sequence, c.X, c.Y)
+		}
+	}
+}
+
 func TestCursorMovement(t *testing.T) {
 	term := newTerm(10, 5)
 	feed(term, "\x1b[3;4H")
@@ -142,6 +170,40 @@ func TestEraseDisplayDoesNotKeepTheBlankRowsBelowTheContent(t *testing.T) {
 	feed(term, "\x1b[H\x1b[2J")
 	if got := term.Scrollback(); got != 1 {
 		t.Fatalf("scrollback = %d, want only the row that held content", got)
+	}
+}
+
+func TestRepeatedEraseDisplayDoesNotGrowScrollbackWithRefreshFrames(t *testing.T) {
+	term := New(12, 4, 100)
+	feed(term, "before\r\n")
+
+	feed(term, "\x1b[H\x1b[2J")
+	history := term.Scrollback()
+	feed(term, "\x1b[Hframe one")
+	feed(term, "\x1b[H\x1b[2J")
+	feed(term, "\x1b[Hframe two")
+	feed(term, "\x1b[H\x1b[2J")
+
+	if got := term.Scrollback(); got != history {
+		t.Fatalf("scrollback = %d after repeated refresh clears, want %d", got, history)
+	}
+	expectText(t, term, "")
+}
+
+func TestCommandStartAllowsANewMainScreenClearInScrollback(t *testing.T) {
+	term := New(12, 4, 100)
+	term.SetPromptToken("t")
+	feed(term, "before\r\n\x1b]133;C;motty=t\x07")
+
+	feed(term, "\x1b[H\x1b[2Jframe")
+	feed(term, "\x1b[H\x1b[2J")
+	historyAfterRefresh := term.Scrollback()
+
+	feed(term, "\x1b]133;C;motty=t\x07")
+	feed(term, "\x1b[Hnew frame")
+	feed(term, "\x1b[H\x1b[2J")
+	if got := term.Scrollback(); got <= historyAfterRefresh {
+		t.Fatalf("scrollback = %d after a new command clear, want more than %d", got, historyAfterRefresh)
 	}
 }
 
@@ -600,7 +662,7 @@ func TestRepliesToQueries(t *testing.T) {
 		"\x1b[0n",
 		"\x1b[3;7R",
 		"\x1b[?3;7R",
-		"\x1b[?62;22c", "\x1b[?62;22c", "\x1b[>1;10;0c", "\x1b[?62;22c",
+		"\x1b[?62;4;22c", "\x1b[?62;4;22c", "\x1b[>1;10;0c", "\x1b[?62;4;22c",
 		"\x1b[?25;1$y", "\x1b[?2004;2$y", "\x1b[?9999;0$y", "\x1b[4;2$y",
 		"\x1b[?1;1$y",
 		"\x1b]10;rgb:aaaa/bbbb/cccc\x1b\\", "\x1b]11;rgb:0101/0202/0303\x1b\\",
@@ -726,6 +788,10 @@ func TestUnsupportedStringsAreSkipped(t *testing.T) {
 	expectText(t, term, "abcde")
 }
 
+// TestC1BytesAreNotStringControls keeps issue #36 fixed: an eight-bit C1 value
+// is a UTF-8 continuation byte inside a control string, so it is payload and
+// never a terminator. The code point it stands for is another matter: U+009C
+// written as its own two bytes ends the string (see c1_test.go).
 func TestC1BytesAreNotStringControls(t *testing.T) {
 	for _, b := range []byte{0x90, 0x9C, 0x9D, 0x9F} {
 		screen := newTerm(40, 3)
@@ -735,7 +801,9 @@ func TestC1BytesAreNotStringControls(t *testing.T) {
 			t.Fatalf("bare %x opened a control string", b)
 		}
 
-		for _, payload := range []string{string([]byte{b}), string(rune(b))} {
+		// The byte is payload on its own, and as the middle byte of a
+		// three-byte character such as U+2733, which really does carry 0x9C.
+		for _, payload := range []string{string([]byte{b}), "\xe2" + string([]byte{b}) + "\xb3"} {
 			screen := newTerm(40, 3)
 			feed(screen, "\x1b]0;previous\x07\x1b]0;left"+payload+"right")
 			if screen.Title() != "previous" || screen.Text() != "" || screen.state != stOSC {

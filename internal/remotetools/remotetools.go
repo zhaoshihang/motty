@@ -6,6 +6,7 @@ package remotetools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -24,8 +25,9 @@ type Runner interface {
 var (
 	// ErrUnsupported means the server's ps does not understand the options used.
 	ErrUnsupported = errors.New("remotetools: this server's ps is not supported")
-	// ErrNoContainerRuntime means the server has neither Docker nor Podman.
-	ErrNoContainerRuntime = errors.New("remotetools: neither docker nor podman is installed")
+	// ErrNoContainerRuntime means the server has neither Docker, Podman nor
+	// nerdctl (containerd).
+	ErrNoContainerRuntime = errors.New("remotetools: neither docker, podman nor nerdctl is installed")
 	// ErrContainerPermission means the engine is installed but its socket
 	// refuses the login user, which a privileged run can get past.
 	ErrContainerPermission = errors.New("remotetools: permission denied by the container engine")
@@ -81,6 +83,12 @@ type Process struct {
 	// StartIdentity is empty when this reading cannot safely identify an
 	// instance. Legacy listings deliberately remain read-only for guarded APIs.
 	StartIdentity string
+	// ContainerID and ContainerName identify the container owning this host
+	// process when detected via cgroup matching; empty for host processes.
+	ContainerID   string
+	ContainerName string
+	// ListeningPorts lists the observed local socket ports in numeric order.
+	ListeningPorts string
 }
 
 // Signal is a signal that may be sent to a process.
@@ -261,22 +269,47 @@ func run(ctx context.Context, runner Runner, command string) error {
 
 // Container is one line of the container table.
 type Container struct {
-	ID     string
-	Name   string
-	Image  string
-	State  string // running, exited, paused, ...
-	Status string // the human line: "Up 2 hours"
+	ID             string
+	Name           string
+	Image          string
+	State          string // running, exited, paused, ...
+	Status         string // the human line: "Up 2 hours"
+	Ports          string // published ports summary from docker ps
+	Networks       string // the networks docker ps lists, "host" for the host network
+	ComposeProject string // com.docker.compose.project label when present
+	ComposeService string // com.docker.compose.service label when present
 }
 
 // Running reports whether the container is up.
 func (container Container) Running() bool { return container.State == "running" }
 
-const containerCommand = "docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}' 2>&1"
+// Paused reports whether the container is paused.
+func (container Container) Paused() bool { return container.State == "paused" }
+
+const containerCommand = "docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.Ports}}|{{.Networks}}|{{json .Labels}}' 2>&1"
+const portsContainerCommand = "docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.Ports}}|{{json .Labels}}' 2>&1"
+const basicContainerCommand = "docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}' 2>&1"
 const legacyContainerCommand = "docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}' 2>&1"
+
+// nerdctlContainerCommand reads the container list from nerdctl, which reaches
+// containerd. Its listing has no State or Networks template fields, but knows
+// the status, published ports, Compose labels and the network label nerdctl
+// stores on the container.
+const nerdctlContainerCommand = `docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Label "nerdctl/networks"}}' 2>&1`
 
 // Containers lists every container, running ones first.
 func Containers(ctx context.Context, runner Runner) ([]Container, error) {
+	if runtime, known := runnerRuntime(runner); known && runtime == RuntimeContainerd {
+		return nerdctlContainers(ctx, runner)
+	}
 	output, err := runner.RunCommand(ctx, containerCommand, maxOutput)
+	withNetworks := err == nil
+	if err != nil && missingTemplateField(output, "Networks") {
+		output, err = runner.RunCommand(ctx, portsContainerCommand, maxOutput)
+	}
+	if err != nil && (missingTemplateField(output, "Ports") || missingTemplateField(output, "Labels") || strings.Contains(string(output), `function "json" not defined`)) {
+		output, err = runner.RunCommand(ctx, basicContainerCommand, maxOutput)
+	}
 	if err != nil && strings.Contains(string(output), "<.State>") && strings.Contains(string(output), "can't evaluate field State") {
 		output, err = runner.RunCommand(ctx, legacyContainerCommand, maxOutput)
 		if err == nil {
@@ -294,7 +327,87 @@ func Containers(ctx context.Context, runner Runner) ([]Container, error) {
 		line, _, _ := strings.Cut(text, "\n")
 		return nil, &Failure{Message: line, Err: err}
 	}
-	return ParseContainers(output)
+	return parseContainers(output, withNetworks)
+}
+
+// nerdctlContainers reads nerdctl's listing. Its engine is containerd, whose
+// CLI reports a container's status line instead of the separate State field
+// Docker has, so the state is derived from the status. A version without the
+// Label method still lists the four fields every nerdctl prints.
+func nerdctlContainers(ctx context.Context, runner Runner) ([]Container, error) {
+	output, err := runner.RunCommand(ctx, nerdctlContainerCommand, maxOutput)
+	if err != nil && templateFieldError(output) {
+		output, err = runner.RunCommand(ctx, legacyContainerCommand, maxOutput)
+		if err == nil {
+			return parseLegacyContainers(output)
+		}
+	}
+	if err != nil {
+		text := strings.TrimSpace(string(output))
+		if missingContainerCLI(output) {
+			return nil, ErrNoContainerRuntime
+		}
+		if text == "" {
+			return nil, err
+		}
+		line, _, _ := strings.Cut(text, "\n")
+		return nil, &Failure{Message: line, Err: err}
+	}
+	return parseNerdctlContainers(output)
+}
+
+// parseNerdctlContainers reads the eight columns nerdctlContainerCommand
+// prints. Docker's "{{.Networks}}" is a comma-separated list; nerdctl keeps the
+// same names as a JSON array in its own label.
+func parseNerdctlContainers(output []byte) ([]Container, error) {
+	var list []Container
+	for _, line := range strings.Split(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 8)
+		if len(parts) != 8 || !validName(parts[0]) {
+			return nil, &Failure{Message: line, Err: ErrMalformed}
+		}
+		c := Container{
+			ID:             parts[0],
+			Name:           parts[1],
+			Image:          parts[2],
+			State:          stateFromStatus(parts[3]),
+			Status:         parts[3],
+			Ports:          strings.TrimSpace(parts[4]),
+			ComposeProject: strings.TrimSpace(parts[5]),
+			ComposeService: strings.TrimSpace(parts[6]),
+			Networks:       nerdctlNetworkNames(parts[7]),
+		}
+		list = append(list, c)
+		if len(list) == maxItems {
+			break
+		}
+	}
+	sort.SliceStable(list, func(a, b int) bool { return list[a].Running() && !list[b].Running() })
+	return list, nil
+}
+
+// nerdctlNetworkNames reads the JSON string array nerdctl stores in the
+// nerdctl/networks label as docker ps' comma-separated network names.
+func nerdctlNetworkNames(label string) string {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return ""
+	}
+	var names []string
+	if err := json.Unmarshal([]byte(label), &names); err != nil {
+		return ""
+	}
+	clean := names[:0]
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" {
+			clean = append(clean, name)
+		}
+	}
+	return strings.Join(clean, ", ")
 }
 
 func stateFromStatus(status string) string {
@@ -340,25 +453,113 @@ func parseLegacyContainers(output []byte) ([]Container, error) {
 	return list, nil
 }
 
-// ParseContainers reads the listing command's output.
+// ParseContainers reads the listing command's output, accepting both the
+// extended seven-column format (with ports and JSON or raw labels) and the
+// five-column format used by older engines and existing fixtures.
 func ParseContainers(output []byte) ([]Container, error) {
+	return parseContainers(output, false)
+}
+
+// parseContainers reads the listing; withNetworks says the output is the
+// eight-column format, whose networks sit between the ports and the labels.
+// The command that ran decides it, not the line: labels may hold a '|'. A
+// line of seven columns still reads as the format without networks.
+func parseContainers(output []byte, withNetworks bool) ([]Container, error) {
+	columns := 7
+	if withNetworks {
+		columns = 8
+	}
 	var list []Container
+	lastExtended := false
 	for _, line := range strings.Split(string(output), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "|", 5)
-		if len(parts) != 5 || !validName(parts[0]) {
+		parts := strings.SplitN(line, "|", columns)
+		if len(parts) != columns && len(parts) != 7 && len(parts) != 5 {
+			// Guard against engines/fixtures that emit raw multiline label
+			// values (such as OCI image descriptions with embedded newlines).
+			if lastExtended && len(list) > 0 {
+				if project, service := parseComposeLabels(line); project != "" || service != "" {
+					if list[len(list)-1].ComposeProject == "" && project != "" {
+						list[len(list)-1].ComposeProject = project
+					}
+					if list[len(list)-1].ComposeService == "" && service != "" {
+						list[len(list)-1].ComposeService = service
+					}
+				}
+				continue
+			}
 			return nil, &Failure{Message: line, Err: ErrMalformed}
 		}
-		list = append(list, Container{ID: parts[0], Name: parts[1], Image: parts[2], State: parts[3], Status: parts[4]})
+		if !validName(parts[0]) {
+			if lastExtended && len(list) > 0 {
+				if project, service := parseComposeLabels(line); project != "" || service != "" {
+					if list[len(list)-1].ComposeProject == "" && project != "" {
+						list[len(list)-1].ComposeProject = project
+					}
+					if list[len(list)-1].ComposeService == "" && service != "" {
+						list[len(list)-1].ComposeService = service
+					}
+				}
+				continue
+			}
+			return nil, &Failure{Message: line, Err: ErrMalformed}
+		}
+		c := Container{ID: parts[0], Name: parts[1], Image: parts[2], State: parts[3], Status: parts[4]}
+		if len(parts) >= 7 {
+			c.Ports = strings.TrimSpace(parts[5])
+			if len(parts) == 8 {
+				c.Networks = strings.TrimSpace(parts[6])
+			}
+			c.ComposeProject, c.ComposeService = parseComposeLabels(parts[len(parts)-1])
+			lastExtended = true
+		} else {
+			lastExtended = false
+		}
+		list = append(list, c)
 		if len(list) == maxItems {
 			break
 		}
 	}
 	sort.SliceStable(list, func(a, b int) bool { return list[a].Running() && !list[b].Running() })
 	return list, nil
+}
+
+// parseComposeLabels extracts standard Docker Compose project and service
+// labels from docker ps's {{json .Labels}} (JSON string on Docker, JSON object
+// on Podman) or raw comma-separated {{.Labels}} field.
+func parseComposeLabels(labels string) (project, service string) {
+	labels = strings.TrimSpace(labels)
+	if labels == "" || labels == "null" {
+		return "", ""
+	}
+	if strings.HasPrefix(labels, "{") {
+		var m map[string]string
+		if err := json.Unmarshal([]byte(labels), &m); err == nil {
+			return strings.TrimSpace(m["com.docker.compose.project"]), strings.TrimSpace(m["com.docker.compose.service"])
+		}
+	}
+	if strings.HasPrefix(labels, `"`) {
+		var unquoted string
+		if err := json.Unmarshal([]byte(labels), &unquoted); err == nil {
+			labels = unquoted
+		}
+	}
+	for _, entry := range strings.Split(labels, ",") {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "com.docker.compose.project":
+			project = strings.TrimSpace(value)
+		case "com.docker.compose.service":
+			service = strings.TrimSpace(value)
+		}
+	}
+	return project, service
 }
 
 var namePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
@@ -375,6 +576,9 @@ const (
 	Stop
 	Restart
 	Remove
+	Pause
+	Unpause
+	ForceRemove
 )
 
 func (action Action) verb() string {
@@ -385,6 +589,12 @@ func (action Action) verb() string {
 		return "restart"
 	case Remove:
 		return "rm"
+	case Pause:
+		return "pause"
+	case Unpause:
+		return "unpause"
+	case ForceRemove:
+		return "rm -f"
 	}
 	return "start"
 }
@@ -397,6 +607,18 @@ func Do(ctx context.Context, runner Runner, action Action, id string) error {
 	return run(ctx, runner, "docker "+action.verb()+" "+id+" 2>&1")
 }
 
+// RenameContainer renames one container. Both id and newName are validated
+// against the restricted Docker object name alphabet.
+func RenameContainer(ctx context.Context, runner Runner, id, newName string) error {
+	if !validName(id) {
+		return fmt.Errorf("remotetools: %q is not a container id", id)
+	}
+	if !validName(newName) {
+		return fmt.Errorf("remotetools: %q is not a container name", newName)
+	}
+	return run(ctx, runner, "docker rename "+id+" "+newName+" 2>&1")
+}
+
 // LogsCommand is the command line that follows a container's log, for the user
 // to run in their own terminal.
 func LogsCommand(runtime Runtime, id string) (string, bool) {
@@ -406,34 +628,51 @@ func LogsCommand(runtime Runtime, id string) (string, bool) {
 	return runtime.CLI() + " logs -f --tail 200 " + id, true
 }
 
-// ShellCommand probes a fixed set of shells before opening a PTY. A shell's
-// later exit status belongs to the user and never triggers another candidate.
-func ShellCommand(ctx context.Context, runner Runner, runtime Runtime, id string) (string, error) {
+// resolveContainerID validates id and expands a short container ID to its full
+// 64-character hex identifier so subsequent exec commands target one container.
+func resolveContainerID(ctx context.Context, runner Runner, id string) (string, error) {
 	if !containerIDPattern.MatchString(id) {
 		return "", fmt.Errorf("remotetools: %q is not a container id", id)
 	}
-	if len(id) != 64 {
-		output, err := runner.RunCommand(ctx, "docker inspect --format '{{.Id}}' "+id+" 2>&1", maxOutput)
-		if err != nil {
-			message, _, _ := strings.Cut(strings.TrimSpace(string(output)), "\n")
-			if message != "" {
-				return "", &Failure{Message: message, Err: err}
-			}
-			return "", err
-		}
-		id = strings.TrimSpace(string(output))
-		if len(id) != 64 || !containerIDPattern.MatchString(id) {
-			return "", ErrMalformed
-		}
+	if len(id) == 64 {
+		return id, nil
 	}
-	for _, shell := range [...]string{"sh", "bash", "ash"} {
+	output, err := runner.RunCommand(ctx, "docker inspect --format '{{.Id}}' "+id+" 2>&1", maxOutput)
+	if err != nil {
+		message, _, _ := strings.Cut(strings.TrimSpace(string(output)), "\n")
+		if message != "" {
+			return "", &Failure{Message: message, Err: err}
+		}
+		return "", err
+	}
+	id = strings.TrimSpace(string(output))
+	if len(id) != 64 || !containerIDPattern.MatchString(id) {
+		return "", ErrMalformed
+	}
+	return id, nil
+}
+
+func missingShellMessage(shell string, output []byte) bool {
+	message := strings.ToLower(string(output))
+	if strings.Contains(message, "exec: \""+shell+"\"") &&
+		(strings.Contains(message, "executable file not found") || strings.Contains(message, "no such file or directory")) {
+		return true
+	}
+	// crun names the missing executable separately from the OS error.
+	return strings.Contains(message, "executable file `"+shell+"` not found in $path: no such file or directory")
+}
+
+func probeContainerShell(ctx context.Context, runner Runner, runtime Runtime, id string, shells []string) (string, error) {
+	id, err := resolveContainerID(ctx, runner, id)
+	if err != nil {
+		return "", err
+	}
+	for _, shell := range shells {
 		output, err := runner.RunCommand(ctx, "docker exec "+id+" "+shell+" -c : 2>&1", maxOutput)
 		if err == nil {
 			return runtime.CLI() + " exec -it " + id + " " + shell, nil
 		}
-		message := strings.ToLower(string(output))
-		if strings.Contains(message, "exec: \""+shell+"\"") &&
-			(strings.Contains(message, "executable file not found") || strings.Contains(message, "no such file or directory")) {
+		if missingShellMessage(shell, output) {
 			continue
 		}
 		if line, _, found := strings.Cut(strings.TrimSpace(string(output)), "\n"); found {
@@ -444,4 +683,164 @@ func ShellCommand(ctx context.Context, runner Runner, runtime Runtime, id string
 		return "", err
 	}
 	return "", ErrNoShell
+}
+
+// ShellCommand probes a fixed set of shells before opening a PTY. A shell's
+// later exit status belongs to the user and never triggers another candidate.
+func ShellCommand(ctx context.Context, runner Runner, runtime Runtime, id string) (string, error) {
+	return probeContainerShell(ctx, runner, runtime, id, []string{"sh", "bash", "ash"})
+}
+
+// ShellCommandPrefer tries preferred first and falls back to the standard
+// container shells (sh, bash, ash) if preferred is not installed.
+func ShellCommandPrefer(ctx context.Context, runner Runner, runtime Runtime, id, preferred string) (string, error) {
+	preferred = strings.TrimSpace(preferred)
+	if preferred == "" {
+		return ShellCommand(ctx, runner, runtime, id)
+	}
+	if !validPlainShellToken(preferred) {
+		return "", fmt.Errorf("remotetools: %q is not a valid shell name", preferred)
+	}
+	candidates := make([]string, 0, 4)
+	candidates = append(candidates, preferred)
+	for _, fallback := range [...]string{"sh", "bash", "ash"} {
+		if fallback != preferred {
+			candidates = append(candidates, fallback)
+		}
+	}
+	return probeContainerShell(ctx, runner, runtime, id, candidates)
+}
+
+// ShellCommandWith probes a specific shell inside the container before opening
+// a PTY, returning ErrNoShell if that shell is not installed.
+func ShellCommandWith(ctx context.Context, runner Runner, runtime Runtime, id, shell string) (string, error) {
+	shell = strings.TrimSpace(shell)
+	if shell == "" || !validPlainShellToken(shell) {
+		return "", fmt.Errorf("remotetools: %q is not a valid shell name", shell)
+	}
+	return probeContainerShell(ctx, runner, runtime, id, []string{shell})
+}
+
+const maxCustomShellCommand = 1024
+
+// ParseCustomShellCommand splits a single-line container exec command into
+// argv tokens using POSIX quoting rules (single quotes, double quotes, and
+// backslash escapes). It returns false for empty commands, control characters,
+// or unbalanced quotes.
+func ParseCustomShellCommand(command string) ([]string, bool) {
+	command = strings.TrimSpace(command)
+	if command == "" || len(command) > maxCustomShellCommand {
+		return nil, false
+	}
+	for i := 0; i < len(command); i++ {
+		b := command[i]
+		if b < 0x20 && b != '\t' || b == 0x7f {
+			return nil, false
+		}
+	}
+	var args []string
+	var current strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		switch {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			} else {
+				current.WriteByte(c)
+			}
+		case inDouble:
+			if c == '"' {
+				inDouble = false
+			} else if c == '\\' && i+1 < len(command) {
+				next := command[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					current.WriteByte(next)
+					i++
+				} else {
+					current.WriteByte(c)
+				}
+			} else {
+				current.WriteByte(c)
+			}
+		default:
+			switch c {
+			case ' ', '\t':
+				if inToken {
+					args = append(args, current.String())
+					current.Reset()
+					inToken = false
+				}
+			case '\'':
+				inSingle = true
+				inToken = true
+			case '"':
+				inDouble = true
+				inToken = true
+			case '\\':
+				if i+1 >= len(command) {
+					return nil, false
+				}
+				i++
+				current.WriteByte(command[i])
+				inToken = true
+			default:
+				current.WriteByte(c)
+				inToken = true
+			}
+		}
+	}
+	if inSingle || inDouble {
+		return nil, false
+	}
+	if inToken {
+		args = append(args, current.String())
+	}
+	if len(args) == 0 || args[0] == "" {
+		return nil, false
+	}
+	return args, true
+}
+
+func validPlainShellToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' && c != '/' && c != ':' && c != '@' && c != '+' && c != '=' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func formatShellArg(arg string) string {
+	if validPlainShellToken(arg) {
+		return arg
+	}
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+}
+
+// CustomShellCommand builds an interactive container exec command line for a
+// user-specified command. Each parsed argument is safely quoted so host shell
+// metacharacters cannot execute outside the container.
+func CustomShellCommand(ctx context.Context, runner Runner, runtime Runtime, id, command string) (string, error) {
+	args, ok := ParseCustomShellCommand(command)
+	if !ok {
+		return "", fmt.Errorf("remotetools: invalid container command")
+	}
+	id, err := resolveContainerID(ctx, runner, id)
+	if err != nil {
+		return "", err
+	}
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = formatShellArg(arg)
+	}
+	return runtime.CLI() + " exec -it " + id + " " + strings.Join(quoted, " "), nil
 }

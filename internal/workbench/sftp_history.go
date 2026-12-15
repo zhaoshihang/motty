@@ -101,6 +101,8 @@ type sftpNavigation struct {
 	reveal sftpReveal
 	// parentEntry is the directory just left on manual navigation to its parent.
 	parentEntry string
+	// deleteFallback is the deletion's parent if a refreshed descendant vanished.
+	deleteFallback string
 }
 
 func (state *State) beginSFTPNavigation(view *sftpView, local bool, directory string, kind sftpNavigationKind, index int) sftpNavigation {
@@ -260,7 +262,7 @@ func (state *State) sftpNavigationReady(view *sftpView, local bool) bool {
 	if view == nil || view.dialog != sftpDialogNone || view.editPath != "" {
 		return false
 	}
-	if w := view.detached; w != nil && (w.closed || w.closeConfirm || w.bookmark.open || w.browse.pending != nil || w.externalConflict != 0 || local && w.pendingLocal != "" || !local && !w.connected()) {
+	if w := view.detached; w != nil && (w.closed || w.closeConfirm || w.sudoSFTPOpen || w.view.bookmark.open || w.browse.pending != nil || w.externalConflict != 0 || local && w.pendingLocal != "" || !local && !w.connected()) {
 		return false
 	}
 	if local {
@@ -367,6 +369,21 @@ func sftpHistoryChord(event gfx.KeyEvent) (int, bool) {
 	return 0, false
 }
 
+// sftpHistoryButton is sftpHistoryChord for the mouse's side buttons: the Back
+// and Forward of the same history, pressed once.
+func sftpHistoryButton(event gfx.PointerEvent) (int, bool) {
+	if event.Kind != gfx.PointerDown {
+		return 0, false
+	}
+	switch event.Button {
+	case gfx.PointerButtonBack:
+		return -1, true
+	case gfx.PointerButtonForward:
+		return 1, true
+	}
+	return 0, false
+}
+
 func (state *State) sftpHistoryKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 	delta, chord := sftpHistoryChord(event)
 	if !chord || state.activeSection != sectionTerminal || state.modal != modalNone || state.transfers.open || !state.filesPanelShown() {
@@ -380,7 +397,26 @@ func (state *State) sftpHistoryKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 		return gfx.EventResult{}, false
 	}
 	session, ok := state.sessionByIDPointer(state.activeSessionID)
-	if !ok || session.files == nil || session.files.editPath != "" || session.files.dialog != sftpDialogNone {
+	if !ok || session.files == nil || session.files.editPath != "" || session.files.dialogOpen() {
+		return gfx.EventResult{}, false
+	}
+	state.navigateSFTPHistory(session.files, session.files.local, delta)
+	return gfx.EventResult{Handled: true, Repaint: true}, true
+}
+
+// sftpHistoryPointer navigates the docked file panel with a mouse's side
+// buttons, the same Back and Forward its menu and Alt+Left and Alt+Right ask
+// for. The press belongs to the panel the pointer is over: it does not fall
+// through to the row under it, and a folder with nothing to navigate to leaves
+// the row alone as well.
+func (state *State) sftpHistoryPointer(event gfx.PointerEvent) (gfx.EventResult, bool) {
+	delta, ok := sftpHistoryButton(event)
+	if !ok || state.activeSection != sectionTerminal || state.modal != modalNone || state.transfers.open ||
+		!state.filesPanelShown() || !state.contextPanelHit(event.Target) {
+		return gfx.EventResult{}, false
+	}
+	session, ok := state.sessionByIDPointer(state.activeSessionID)
+	if !ok || session.files == nil {
 		return gfx.EventResult{}, false
 	}
 	state.navigateSFTPHistory(session.files, session.files.local, delta)

@@ -28,7 +28,7 @@ type windowsOnOneStore struct {
 
 func newWindowsOnOneStore(t *testing.T) *windowsOnOneStore {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testProfileDir(t)
 	path := filepath.Join(dir, "state.json")
 	if err := saveState(path, savedState{Hosts: sampleHosts}); err != nil {
 		t.Fatal(err)
@@ -72,6 +72,32 @@ func TestASettingChangedInOneWindowReachesTheOthers(t *testing.T) {
 	pair.first.save()
 	if pair.second.appearanceMode != appearancePinnedLight {
 		t.Fatalf("the second window is still in look %v", pair.second.appearanceMode)
+	}
+}
+
+func TestInterfaceAnimationSwitch(t *testing.T) {
+	pair := newWindowsOnOneStore(t)
+	pair.first.activeSection = sectionSettings
+	if pair.first.animationsOff || pair.second.animationsOff {
+		t.Fatal("an existing configuration should use system animation preferences")
+	}
+	for _, off := range []bool{true, false} {
+		if !pair.first.clickSettings(hitSettingsAnimationsOff) || pair.second.animationsOff != off {
+			t.Fatalf("switch did not persist animations_off=%v across windows", off)
+		}
+		for _, systemReduced := range []bool{true, false} {
+			var canvas gfx.Canvas
+			canvas.SetReduceMotion(systemReduced)
+			canvas.BeginFrame()
+			previous := pair.second.beginInterfacePaint(&canvas)
+			paintBusySpinner(&canvas, pair.second.Theme(), gfx.Rect{Width: 16, Height: 16})
+			canvas.SetReduceMotion(previous)
+			canvas.EndFrame()
+			_, scheduled := canvas.NextFrame()
+			if canvas.ReduceMotion() != systemReduced || scheduled != (!systemReduced && !off) {
+				t.Fatalf("switch off=%v, system reduced=%v: restored=%v, spinner scheduled=%v", off, systemReduced, canvas.ReduceMotion(), scheduled)
+			}
+		}
 	}
 }
 

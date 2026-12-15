@@ -118,6 +118,44 @@ func TestWorkspaceLayoutDragAutoSavesWithoutReconnectAndEscapeReturnsFocus(t *te
 	}
 }
 
+func TestWorkspaceLayoutPresetsRemainClickableWithoutReconnect(t *testing.T) {
+	for _, viewport := range []struct {
+		name  string
+		width int
+	}{
+		{name: "wide", width: 1400},
+		{name: "narrow", width: 680},
+	} {
+		t.Run(viewport.name, func(t *testing.T) {
+			world, options := newWorld(t)
+			state := newTestState(t, options)
+			workspace := launchTemporaryWorkspace(t, state, 0, 1, 2)
+			for _, connection := range world.conns {
+				finishWorkspaceConnection(t, state, connection)
+			}
+			before := paneSessionIDs(state.deck.Panes(workspace, nil))
+			dials := len(world.configs)
+			view := workspaceEditorView(t, state)
+			if err := view.Resize(viewport.width, 900); err != nil {
+				t.Fatal(err)
+			}
+			workspaceEditorClick(t, view, hitWorkspaceHeaderLayout)
+			for index := len(workspacePresets) - 1; index >= 0; index-- {
+				workspaceEditorClick(t, view, hitWorkspaceHeaderPresets.At(index))
+				if got := state.workspaceLayoutSpec(workspace); !got.Equal(workspacePresets[index]) {
+					t.Fatalf("preset %d applied %+v, want %+v", index, got, workspacePresets[index])
+				}
+				if got := paneSessionIDs(state.deck.Panes(workspace, nil)); !slices.Equal(got, before) {
+					t.Fatalf("preset %d changed sessions from %v to %v", index, before, got)
+				}
+				if len(world.configs) != dials {
+					t.Fatalf("preset %d opened new connections: got %d, want %d", index, len(world.configs), dials)
+				}
+			}
+		})
+	}
+}
+
 func TestWorkspaceTemplateDragAutoSavesThroughWindow(t *testing.T) {
 	world, options := newWorld(t)
 	state := newTestState(t, options)
@@ -208,7 +246,7 @@ func TestWorkspaceDraftDragPreservesItsOrderOnSaveAndLaunch(t *testing.T) {
 	}
 	workspaceEditorDrag(t, view, hitWorkspaceDraftCards.At(0), hitWorkspaceDraftCards.At(1))
 	want := []string{state.hosts[1].CatalogID, state.hosts[0].CatalogID}
-	if !slices.Equal(state.workspaceDraftSelectedCatalogIDs(), want) {
+	if !slices.Equal(state.workspaceDraftOrderedIDs(), want) {
 		t.Fatal("draft drag did not reorder the selected hosts")
 	}
 	workspaceEditorClickLabel(t, view, state.messages.WorkspaceDraftSave)
@@ -304,5 +342,56 @@ func TestWorkspaceCardKeyboardReorderKeepsTheMovedHostFocused(t *testing.T) {
 	want := []string{template.HostIDs[1], template.HostIDs[0], template.HostIDs[2]}
 	if !slices.Equal(state.templates[0].HostIDs, want) || view.Snapshot().Focused != hitWorkspaceTemplateCards.At(1) {
 		t.Fatalf("keyboard reorder = %v, focus %v", state.templates[0].HostIDs, view.Snapshot().Focused)
+	}
+}
+
+func TestWorkspaceCardKeyboardReorderAcrossSplitTab(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	openWorkspaceTabs(t, state, 0, 1)
+	state.Click(hitPaneSplitHorizontal)
+	state.Click(hitWorkspaceHeaderSave)
+	state.Click(hitWorkspaceSaveSubmit)
+	if len(state.templates) != 1 {
+		t.Fatal("could not save split template")
+	}
+	state.activeSection = sectionWorkspaces
+	template := &state.templates[0]
+	before := slices.Clone(template.HostIDs)
+	view := workspaceEditorView(t, state)
+	workspaceEditorClick(t, view, hitWorkspaceTemplateCards.At(2))
+	// One keypress crosses the entire split, from index 2 to index 0.
+	if err := view.Driver().Key(gfx.KeyLeft, gfx.ModifierAlt); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{before[2], before[0], before[1]}
+	if !slices.Equal(template.HostIDs, want) || view.Snapshot().Focused != hitWorkspaceTemplateCards.At(0) {
+		t.Fatalf("keyboard reorder = %v, focus %v", template.HostIDs, view.Snapshot().Focused)
+	}
+	cells := workspaceLayoutCells(3, template.Layout)
+	if cells[0].Width != 1 || cells[1].Width != .5 || cells[2].Width != .5 {
+		t.Fatalf("template split moved to the wrong hosts: %+v", cells)
+	}
+}
+
+func TestWorkspaceCardsRemainClickableAfterRepeatedTabReorders(t *testing.T) {
+	state := manyHostsState(t, 6)
+	openWorkspaceTabs(t, state, 0, 1, 2, 3, 4, 5)
+	state.Click(hitPaneSplitHorizontal)
+	state.togglePaneMaximized(0)
+	workspace := state.deck.ActiveWorkspace()
+	for range 4 {
+		panes := state.Panes(nil)
+		last := panes[len(panes)-1].ID
+		state.reorderWorkspaceFocusTab(workspace, last, 0)
+		if state.Panes(nil)[0].ID != last {
+			t.Fatal("the last tab did not move to the front")
+		}
+	}
+	state.togglePaneMaximized(0)
+	view := workspaceEditorView(t, state)
+	workspaceEditorClick(t, view, hitWorkspaceHeaderLayout)
+	workspaceEditorClick(t, view, hitWorkspaceLayoutCards.At(0))
+	if got := view.Snapshot().Focused; got != hitWorkspaceLayoutCards.At(0) {
+		t.Fatalf("first card could not take focus after reordering: %v", got)
 	}
 }

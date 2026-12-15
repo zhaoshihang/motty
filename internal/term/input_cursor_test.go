@@ -62,10 +62,64 @@ func TestInputMoveAcrossSoftWrap(t *testing.T) {
 	}
 }
 
+func TestInputMoveAcrossPastedNewlinesAndSoftWrap(t *testing.T) {
+	screen := promptTerminal(12, "\x1b[?2004h")
+	screen.BeginMultilineInput()
+	screen.Write([]byte("curl url \\\r\n  -H 'long header'\r\n  -b 你好"))
+
+	for _, tc := range []struct {
+		position Position
+		want     int
+	}{
+		{Position{Row: 0, Column: 7}, -32},
+		{Position{Row: 0, Column: 11}, -28},
+		{Position{Row: 1, Column: 2}, -24},
+		{Position{Row: 2, Column: 3}, -11},
+		{Position{Row: 3, Column: 6}, -2},
+	} {
+		if got, ok := screen.InputMove(tc.position); !ok || got != tc.want {
+			t.Errorf("click %+v: got %d, %v; want %d, true", tc.position, got, ok, tc.want)
+		}
+	}
+
+	screen.Write([]byte("\x1b[1;8H")) // The shell moved the cursor back to the URL.
+	if got, ok := screen.InputMove(Position{Row: 3, Column: 5}); !ok || got != 30 {
+		t.Errorf("move forward across newlines: got %d, %v; want 30, true", got, ok)
+	}
+	if _, ok := screen.InputMove(Position{Row: 4, Column: 0}); ok {
+		t.Error("moved below the editable input")
+	}
+	screen.Write([]byte("\x1b[?2004l\x1b[?2004h"))
+	if _, ok := screen.InputMove(Position{Row: 3, Column: 5}); ok {
+		t.Error("reused the old edit buffer after the shell left bracketed paste mode")
+	}
+}
+
+func TestInputMoveIgnoresRightPromptAcrossPastedNewline(t *testing.T) {
+	screen := promptTerminal(24, "\x1b[16CRIGHT\x1b[21D\x1b[?2004h")
+	screen.BeginMultilineInput()
+	screen.Write([]byte("echo \\\r\n  arg"))
+	if got, ok := screen.InputMove(Position{Row: 0, Column: 6}); !ok || got != -8 {
+		t.Errorf("move across right prompt row: got %d, %v; want -8, true", got, ok)
+	}
+	if got, ok := screen.InputMove(Position{Row: 0, Column: 14}); !ok || got != -6 {
+		t.Errorf("click past the end of the first row: got %d, %v; want -6, true", got, ok)
+	}
+}
+
+func TestInputMoveSkipsPaddingBeforeWideCharacterWrap(t *testing.T) {
+	screen := promptTerminal(7, "\x1b[?2004h")
+	screen.BeginMultilineInput()
+	screen.Write([]byte("abcd你z\r\nnext"))
+	if got, ok := screen.InputMove(Position{Row: 0, Column: 2}); !ok || got != -11 {
+		t.Errorf("move across wide character wrap: got %d, %v; want -11, true", got, ok)
+	}
+}
+
 func TestInputMoveRefusesWhatItCannotPlace(t *testing.T) {
 	click := Position{Row: 0, Column: 4}
 	// A line that ends with a hard newline is not one editable line.
-	term := promptTerminal(40, "echo \\\r\n> more")
+	term := promptTerminal(40, "\x1b[?2004hecho \\\r\n> more")
 	if _, ok := term.InputMove(click); ok {
 		t.Error("moved across a hard line break")
 	}
@@ -97,5 +151,278 @@ func TestInputMoveRefusesWhatItCannotPlace(t *testing.T) {
 	term.Resize(20, 6)
 	if _, ok := term.InputMove(click); ok {
 		t.Error("moved after a resize")
+	}
+}
+
+func TestInputEmptyTracksPromptInputIndependentlyOfScrollback(t *testing.T) {
+	// Empty token-bound prompt.
+	term := promptTerminal(40, "")
+	if !term.InputEmpty() {
+		t.Fatal("empty token-bound prompt reported InputEmpty=false")
+	}
+
+	// Scrolling up into scrollback must not hide the live empty prompt.
+	term.Write([]byte("\r\n"))
+	for i := 0; i < 15; i++ {
+		term.Write([]byte("history line\r\n"))
+	}
+	term.Write([]byte(inputMarkA + "❯ " + inputMarkB))
+	if !term.Scroll(10) || term.ViewOffset() == 0 {
+		t.Fatal("failed to scroll into scrollback")
+	}
+	if !term.InputEmpty() {
+		t.Fatal("empty prompt while viewing scrollback reported InputEmpty=false")
+	}
+
+	// Typed text moves cursor past InputStart.
+	term.Write([]byte("rm -rf"))
+	if term.InputEmpty() {
+		t.Fatal("partially typed line reported InputEmpty=true")
+	}
+
+	// Moving cursor back to InputStart while text remains must still be false.
+	term.Write([]byte("\x1b[6D"))
+	if term.InputEmpty() {
+		t.Fatal("cursor at InputStart with remaining text reported InputEmpty=true")
+	}
+
+	// Erasing the text back to empty restores InputEmpty.
+	term.Write([]byte("\x1b[K"))
+	if !term.InputEmpty() {
+		t.Fatal("erased prompt line reported InputEmpty=false")
+	}
+
+	// Running command (133;C) and alternate screen clear InputEmpty.
+	term.Write([]byte(inputMarkC))
+	if term.InputEmpty() {
+		t.Fatal("running command reported InputEmpty=true")
+	}
+	term = promptTerminal(40, "")
+	term.Write([]byte("\x1b[?1049h"))
+	if term.InputEmpty() {
+		t.Fatal("alt screen reported InputEmpty=true")
+	}
+
+	// Untokenized markers are never trusted.
+	untrusted := New(40, 6, 100)
+	untrusted.Write([]byte("\x1b]133;A\a$ \x1b]133;B\a"))
+	if untrusted.InputEmpty() {
+		t.Fatal("untokenized prompt reported InputEmpty=true")
+	}
+}
+
+func TestLiveCursorRowIgnoresScrollbackOffset(t *testing.T) {
+	term := New(40, 6, 100)
+	for i := 0; i < 15; i++ {
+		term.Write([]byte("output line\r\n"))
+	}
+	term.Write([]byte("root@box:/etc# "))
+	if !term.Scroll(10) || term.ViewOffset() == 0 {
+		t.Fatal("failed to scroll into scrollback")
+	}
+	before, full, ok := term.LiveCursorRow()
+	if !ok || before != "root@box:/etc# " || full != "root@box:/etc#" {
+		t.Fatalf("LiveCursorRow = %q, %q, %v; want root@box:/etc# ", before, full, ok)
+	}
+	// Cursor moved left over text distinguishes before from full.
+	term.Write([]byte("ls\x1b[2D"))
+	before, full, ok = term.LiveCursorRow()
+	if !ok || before != "root@box:/etc# " || full != "root@box:/etc# ls" {
+		t.Fatalf("LiveCursorRow after left move = %q, %q, %v", before, full, ok)
+	}
+	// Column zero returns ok=false.
+	term.Write([]byte("\r\n"))
+	if _, _, ok := term.LiveCursorRow(); ok {
+		t.Fatal("column zero reported ok=true")
+	}
+}
+
+func TestClearScreenPreservesMultiLineAndCtrlLPromptInputEmpty(t *testing.T) {
+	// Multi-line prompt: OSC 133;A begins on the line above OSC 133;B.
+	// ClearScreen keeps only the cursor's row at row 0 and must keep the
+	// prompt active so InputEmpty and InputMove continue to work (#2371).
+	term := New(40, 6, 100)
+	term.SetPromptToken("t")
+	term.Write([]byte("previous output\r\n" + inputMarkA + "┌──(user@host)-[~/proj]\r\n└─$ " + inputMarkB))
+	if !term.AtPrompt() || !term.InputEmpty() {
+		t.Fatalf("before ClearScreen: AtPrompt=%v InputEmpty=%v", term.AtPrompt(), term.InputEmpty())
+	}
+	if !term.ClearScreen() {
+		t.Fatal("ClearScreen returned false on main screen")
+	}
+	if !term.AtPrompt() || !term.InputEmpty() {
+		t.Fatalf("after ClearScreen on multi-line prompt: AtPrompt=%v InputEmpty=%v", term.AtPrompt(), term.InputEmpty())
+	}
+	term.Write([]byte("ls -la"))
+	if got, ok := term.InputMove(Position{Row: 0, Column: 4}); !ok || got != -6 {
+		t.Fatalf("InputMove after ClearScreen = %d, %v; want -6, true", got, ok)
+	}
+
+	// Ctrl+L redraw (\x1b[H\x1b[2J + PS1 + 133;B without 133;A) pushes the
+	// original promptLine into scrollback; a subsequent ClearScreen must still
+	// preserve AtPrompt and InputEmpty (#2371).
+	term = promptTerminal(40, "")
+	term.Write([]byte("\x1b[H\x1b[2J$ " + inputMarkB))
+	if !term.AtPrompt() || !term.InputEmpty() {
+		t.Fatalf("after CSI 2J + 133;B: AtPrompt=%v InputEmpty=%v", term.AtPrompt(), term.InputEmpty())
+	}
+	if !term.ClearScreen() {
+		t.Fatal("ClearScreen after CSI 2J returned false")
+	}
+	if !term.AtPrompt() || !term.InputEmpty() {
+		t.Fatalf("after CSI 2J + ClearScreen: AtPrompt=%v InputEmpty=%v", term.AtPrompt(), term.InputEmpty())
+	}
+
+	// Token-bound 133;B without a preceding 133;A after 133;C re-anchors
+	// promptActive on the current row.
+	term.Write([]byte(inputMarkC + "out\r\n$ " + inputMarkB))
+	if !term.AtPrompt() || !term.InputEmpty() {
+		t.Fatalf("after standalone token-bound 133;B: AtPrompt=%v InputEmpty=%v", term.AtPrompt(), term.InputEmpty())
+	}
+}
+
+func TestInputSawTextAndLiveCursorStampDistinguishEditsFromMetadata(t *testing.T) {
+	term := promptTerminal(40, "")
+	term.ResetInputSawText()
+	id0, ver0 := term.LiveCursorStamp()
+
+	// Window-title OSC and bare 133;B must neither report input text nor mutate
+	// the live cursor row stamp (#2556).
+	term.Write([]byte("\x1b]0;root@XTJQASSOAP01:~\a" + inputMarkB))
+	if term.TakeInputSawText() {
+		t.Fatal("metadata/133;B falsely reported TakeInputSawText=true")
+	}
+	if id1, ver1 := term.LiveCursorStamp(); id1 != id0 || ver1 != ver0 {
+		t.Fatalf("metadata changed LiveCursorStamp: (%d,%d) -> (%d,%d)", id0, ver0, id1, ver1)
+	}
+
+	// Rewriting the prompt prefix before inputStart (SIGWINCH redraw) must not
+	// report text written into the input region.
+	term.Write([]byte("\r$ \x1b[K" + inputMarkB))
+	if term.TakeInputSawText() {
+		t.Fatal("prompt prefix redraw before inputStart reported TakeInputSawText=true")
+	}
+
+	// Coalesced type + erase in a single Write must latch TakeInputSawText=true
+	// while ending at InputEmpty=true (#2556).
+	term.Write([]byte("ls\b\b\x1b[K"))
+	if !term.InputEmpty() {
+		t.Fatal("expected InputEmpty=true after coalesced erase")
+	}
+	if !term.TakeInputSawText() {
+		t.Fatal("coalesced type+erase in one Write did not latch TakeInputSawText")
+	}
+	if term.TakeInputSawText() {
+		t.Fatal("TakeInputSawText did not reset after being taken")
+	}
+}
+
+// zshEcho renders an edit buffer the way zsh's line editor repaints it after a
+// bracketed paste: rows end in CR CR LF, an empty row writes no character, and
+// a leading indent is crossed with cursor-right instead of written spaces, so
+// the cells it skips stay unwritten.
+func zshEcho(lines []string) string {
+	var out string
+	for i, l := range lines {
+		if i > 0 {
+			out += "\r\r\n"
+		}
+		indent := 0
+		for indent < len(l) && l[indent] == ' ' {
+			indent++
+		}
+		for range indent {
+			out += "\x1b[C"
+		}
+		if l[indent:] != "" {
+			out += l[indent:] + "\x1b[K"
+		} else {
+			out += "\x1b[K"
+		}
+	}
+	return out
+}
+
+// bufferOffset is the index into the joined edit buffer of the character a
+// click on (row, column) lands on, clamped to the end of that buffer line. The
+// prompt occupies the first row's leading columns.
+func bufferOffset(lines []string, prompt, row, column int) (offset int, ok bool) {
+	if row < 0 || row >= len(lines) {
+		return 0, false
+	}
+	if row == 0 {
+		if column < prompt {
+			return 0, false
+		}
+		column -= prompt
+	}
+	for _, l := range lines[:row] {
+		offset += len(l) + 1
+	}
+	return offset + min(column, len(lines[row])), true
+}
+
+func TestInputMoveMatchesTheEditBufferOfAZshPaste(t *testing.T) {
+	const prompt = 2
+	for _, lines := range [][]string{
+		{"a", "  b", "ccc"},
+		{"a", "", "ccc"},
+		{"echo \\", "  -n \\", "    hi"},
+	} {
+		for cursorAt := range []int{0, 1, 2} {
+			// The shell leaves its cursor at the end of one of the rows.
+			screen := promptTerminal(60, "\x1b[?2004h")
+			screen.BeginMultilineInput()
+			screen.Write([]byte(zshEcho(lines)))
+			row := len(lines) - 1 - cursorAt
+			if row < 0 {
+				continue
+			}
+			end := len(lines[row])
+			if row == 0 {
+				end += prompt
+			}
+			screen.Write([]byte("\x1b[" + itoa(row+1) + ";" + itoa(end+1) + "H"))
+			cursor, _ := bufferOffset(lines, prompt, row, end)
+			for r := 0; r < len(lines)+1; r++ {
+				for c := 0; c < 12; c++ {
+					want, inside := bufferOffset(lines, prompt, r, c)
+					got, ok := screen.InputMove(Position{Row: r, Column: c})
+					if !inside {
+						if ok {
+							t.Errorf("%q cursor row %d: click (%d,%d) outside the buffer moved %d", lines, row, r, c, got)
+						}
+						continue
+					}
+					if !ok || got != want-cursor {
+						t.Errorf("%q cursor row %d: click (%d,%d) = %d, %v; want %d", lines, row, r, c, got, ok, want-cursor)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestInputMoveRefusesRowsTheShellDeleted(t *testing.T) {
+	screen := promptTerminal(60, "\x1b[?2004h")
+	screen.BeginMultilineInput()
+	screen.Write([]byte(zshEcho([]string{"a", "b", "ccc"})))
+	if _, ok := screen.InputMove(Position{Row: 2, Column: 1}); !ok {
+		t.Fatal("the last row of the pasted input was not reachable")
+	}
+	// Delete the last row: the shell erases it and goes back to the end of the
+	// row above. Nothing is left to click on there, and a cursor key sent for
+	// it would be a key the shell cannot honour.
+	screen.Write([]byte("\r\x1b[K\x1b[A\x1b[1C"))
+	if _, ok := screen.InputMove(Position{Row: 2, Column: 1}); ok {
+		t.Error("a click on the row the shell deleted moved the cursor")
+	}
+	if got, ok := screen.InputMove(Position{Row: 0, Column: 2}); !ok || got != -3 {
+		t.Errorf("click on the first row after the delete = %d, %v; want -3, true", got, ok)
+	}
+	// Typing a new line brings the row back.
+	screen.Write([]byte("\r\r\nz"))
+	if got, ok := screen.InputMove(Position{Row: 2, Column: 0}); !ok || got != -1 {
+		t.Errorf("click on the re-created row = %d, %v; want -1, true", got, ok)
 	}
 }

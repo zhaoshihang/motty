@@ -104,9 +104,11 @@ type commandPalette struct {
 	// It starts empty, so every group begins closed and a search is what looks
 	// inside them.
 	expandedGroups []string
+	snippetTree    snippetPickerTree
+	treeMode       bool
+	returnToPicker bool
 	// ctx is the workbench page's declaration context of the last paint; body
 	// declares the dialog into it, kept so a paint makes no closure.
-	ctx  ui.C
 	body func()
 	// listOver records the list's rectangle and chromeOver paints the send
 	// form after the page laid the boxes they use out. They are kept so a paint
@@ -139,6 +141,14 @@ func (state *State) openCommandPalette() {
 }
 
 func (state *State) closeCommandPalette() {
+	state.commandPalette.snippetTree = snippetPickerTree{}
+	state.commandPalette.returnToPicker = false
+	if state.snippets.folderMenu.fromPicker {
+		state.snippets.folderMenu.open = false
+	}
+	if state.snippetMenu.fromPicker {
+		state.snippetMenu.open = false
+	}
 	state.commandPalette.connect, state.commandPalette.snippets, state.commandPalette.localShells = false, false, false
 	state.modal = modalNone
 	state.commandPalette.search = text.Editor{}
@@ -253,7 +263,8 @@ func (state *State) rebuildCommandPalette() {
 			}
 		}
 		if session, _ := state.sessionByIDPointer(state.activeSessionID); session != nil && full && state.remoteToolsOffered(session) {
-			palette.add(messages.Tools.RemoteMenu, hitRemoteToolsOpen)
+			palette.add(messages.Tools.RemoteContainersMenu, hitContainerToolsOpen)
+			palette.add(messages.Tools.RemoteProcessesMenu, hitProcessToolsOpen)
 		}
 		palette.add(messages.History.Title, hitHistoryOpen)
 		palette.add(messages.Completion.Title, hitCompletionOpen)
@@ -438,7 +449,7 @@ func (state *State) refreshCommandPalette() {
 		}
 		if query != "" {
 			if palette.connect {
-				if !matchesSearchWords(entry.search, keywords) {
+				if !matchesConnectWords(entry.search, entry.label, keywords) {
 					continue
 				}
 			} else {
@@ -564,6 +575,9 @@ const commandPaletteRowStep float32 = commandPaletteRowPitch
 const commandPaletteListHeight float32 = commandPaletteVisibleRows*commandPaletteRowStep - 4
 
 func (palette *commandPalette) contentHeight() float32 {
+	if palette.usesSnippetTree() {
+		return float32(len(palette.visible)) * commandPaletteRowStep
+	}
 	return max(0, float32(len(palette.visible))*commandPaletteRowStep-4)
 }
 
@@ -697,7 +711,7 @@ func (state *State) commandPalettePointer(event gfx.PointerEvent) (gfx.EventResu
 	// scrollbar and the dialog's backdrop and close button their presses first.
 	// The identities this file names by hand are the rows, so those presses
 	// reach the gesture below.
-	visible, ok := event.Target.In(hitCommandPaletteItems)
+	visible, ok := palette.rowIndex(event.Target)
 	if !ok {
 		return gfx.EventResult{}, false
 	}
@@ -754,9 +768,15 @@ func (state *State) commandPaletteKey(event gfx.KeyEvent) (gfx.EventResult, bool
 		}
 	}
 	inSearch := event.Target == hitCommandPaletteSearch
-	_, inItems := event.Target.In(hitCommandPaletteItems)
+	focusedRow, inItems := palette.rowIndex(event.Target)
+	if inItems && palette.usesSnippetTree() {
+		palette.selected = focusedRow
+	}
 	if !inSearch && !inItems {
 		return gfx.EventResult{}, false
+	}
+	if result, handled := state.snippetPickerOrderKey(event); handled {
+		return result, true
 	}
 	// Shift+Enter opens the chosen shell with administrator rights, as the
 	// shield beside the row does.
@@ -796,7 +816,7 @@ func (state *State) commandPaletteKey(event gfx.KeyEvent) (gfx.EventResult, bool
 			if first < 0 {
 				return gfx.EventResult{Handled: true, Repaint: true}, true
 			}
-			return gfx.EventResult{Handled: true, Repaint: true, Focus: hitCommandPaletteItems.At(first), FocusVisible: true}, true
+			return gfx.EventResult{Handled: true, Repaint: true, Focus: palette.rowID(first), FocusVisible: true}, true
 		}
 		switch event.Key {
 		case gfx.KeyRight:
@@ -830,12 +850,12 @@ func (state *State) commandPaletteKey(event gfx.KeyEvent) (gfx.EventResult, bool
 		}
 		palette.selected = selected
 		palette.follow()
-		if inSearch {
+		if inSearch && (!palette.usesSnippetTree() || palette.search.String() != "") {
 			return gfx.EventResult{Handled: true, Repaint: true, Focus: hitCommandPaletteSearch}, true
 		}
 		return gfx.EventResult{
 			Handled: true, Repaint: true,
-			Focus: hitCommandPaletteItems.At(palette.selected), FocusVisible: true,
+			Focus: palette.rowID(palette.selected), FocusVisible: true,
 		}, true
 	}
 	switch event.Key {

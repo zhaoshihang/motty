@@ -144,6 +144,71 @@ func TestKittySourceCropUsesLowercaseXYNotUppercaseXY(t *testing.T) {
 	}
 }
 
+// Kitty identifies a placement by its image id and placement id, so resending
+// both moves the placement instead of stacking another copy. Terminal
+// multiplexers redraw a scrolled image this way, and every old copy used to
+// stay behind as a ghost.
+func TestKittySamePlacementIDReplacesEarlierPlacement(t *testing.T) {
+	terminal := New(20, 8, 20)
+	raw := base64.StdEncoding.EncodeToString([]byte{255, 0, 0})
+	feed(terminal, "\x1b_Ga=t,f=24,s=1,v=1,i=42,q=2;"+raw+"\x1b\\")
+	terminal.WaitImages()
+	for _, row := range []int{2, 4, 6} {
+		feed(terminal, "\x1b["+itoa(row)+";1H\x1b_Ga=p,i=42,p=7,c=2,r=1,q=2\x1b\\")
+		terminal.WaitImages()
+		placements := terminal.Images()
+		if len(placements) != 1 || placements[0].ProtocolID != 7 {
+			t.Fatalf("row %d: placements = %+v, want the single p=7 placement", row, placements)
+		}
+		if got, ok := terminal.ImageRow(placements[0].LineID); !ok || got != row-1 {
+			t.Fatalf("row %d: placement is at row %d,%v", row, got, ok)
+		}
+	}
+	// Placements queued before either one is applied replace each other too.
+	feed(terminal, "\x1b[3;1H\x1b_Ga=p,i=42,p=7,c=2,r=1,q=2\x1b\\\x1b[5;1H\x1b_Ga=p,i=42,p=7,c=2,r=1,q=2\x1b\\")
+	terminal.WaitImages()
+	if placements := terminal.Images(); len(placements) != 1 {
+		t.Fatalf("back-to-back placements = %+v, want 1", placements)
+	}
+	// A transmit-and-place with the same image and placement id replaces the
+	// image along with the placement, so it must not leave a copy either.
+	feed(terminal, "\x1b[8;1H\x1b_Ga=T,f=24,s=1,v=1,i=42,p=7,c=2,r=1,q=2;"+raw+"\x1b\\")
+	terminal.WaitImages()
+	if placements := terminal.Images(); len(placements) != 1 {
+		t.Fatalf("transmit-and-place = %+v, want 1", placements)
+	}
+}
+
+// Replacement is scoped by image and by a non-zero placement id: distinct ids
+// keep separate placements of the same image, p=0 is not an identity, and a
+// failed put leaves the placement it names alone.
+func TestKittyPlacementReplacementIsScoped(t *testing.T) {
+	terminal := New(20, 8, 20)
+	raw := base64.StdEncoding.EncodeToString([]byte{255, 0, 0})
+	feed(terminal, "\x1b_Ga=t,f=24,s=1,v=1,i=42,q=2;"+raw+"\x1b\\")
+	terminal.WaitImages()
+	feed(terminal, "\x1b[2;1H\x1b_Ga=p,i=42,p=7,q=2\x1b\\")
+	feed(terminal, "\x1b[3;1H\x1b_Ga=p,i=42,p=8,q=2\x1b\\")
+	feed(terminal, "\x1b[4;1H\x1b_Ga=p,i=42,q=2\x1b\\")
+	feed(terminal, "\x1b[5;1H\x1b_Ga=p,i=42,q=2\x1b\\")
+	terminal.WaitImages()
+	if placements := terminal.Images(); len(placements) != 4 {
+		t.Fatalf("placements = %+v, want 4 distinct placements", placements)
+	}
+	feed(terminal, "\x1b_Ga=t,f=24,s=1,v=1,i=43,q=2;"+raw+"\x1b\\")
+	terminal.WaitImages()
+	feed(terminal, "\x1b[6;1H\x1b_Ga=p,i=43,p=7,q=2\x1b\\")
+	terminal.WaitImages()
+	if placements := terminal.Images(); len(placements) != 5 {
+		t.Fatalf("placements after placing another image = %+v, want 5", placements)
+	}
+	feed(terminal, "\x1b[7;1H\x1b_Ga=p,i=99,p=7,q=2\x1b\\")
+	terminal.WaitImages()
+	if placements := terminal.Images(); len(placements) != 5 {
+		t.Fatalf("placements after a failed put = %+v, want 5", placements)
+	}
+}
+
 func TestKittyQuietHonoredOnContinuationErrors(t *testing.T) {
 	terminal := New(20, 8, 20)
 	var replies bytes.Buffer
@@ -371,7 +436,7 @@ func TestMalformedImagesAndDecompressionBombsAreRejected(t *testing.T) {
 func TestImageStoreCountAndMemoryStayBounded(t *testing.T) {
 	terminal := New(2, 2, 0)
 	for index := 0; index < maxImages+20; index++ {
-		image := terminal.acceptImage([]byte{0, 0, byte(index), 255}, 1, 1, uint32(index+1))
+		image := terminal.acceptImage([]byte{0, 0, byte(index), 255}, 1, 1, uint32(index+1), false)
 		terminal.placeImage(image, 1, 1, 0, 0, 0)
 	}
 	if len(terminal.images.images) != maxImages || len(terminal.images.placements) > maxImagePlacements || terminal.images.bytes > maxImageMemory {
@@ -383,7 +448,7 @@ func TestImageStoreEvictsBeforeTotalPixelMemoryLimit(t *testing.T) {
 	pixels := make([]byte, maxImageBytes)
 	terminal := New(2, 2, 0)
 	for index := 0; index < maxImageMemory/maxImageBytes+1; index++ {
-		if terminal.acceptImage(pixels, 2048, 2048, uint32(index+1)) == nil {
+		if terminal.acceptImage(pixels, 2048, 2048, uint32(index+1), false) == nil {
 			t.Fatalf("image %d was rejected instead of evicting", index)
 		}
 	}
@@ -393,8 +458,8 @@ func TestImageStoreEvictsBeforeTotalPixelMemoryLimit(t *testing.T) {
 }
 
 func TestImageContentIDsAreUniqueAcrossTerminals(t *testing.T) {
-	first := New(2, 2, 0).acceptImage([]byte{0, 0, 0, 255}, 1, 1, 0)
-	second := New(2, 2, 0).acceptImage([]byte{0, 0, 0, 255}, 1, 1, 0)
+	first := New(2, 2, 0).acceptImage([]byte{0, 0, 0, 255}, 1, 1, 0, false)
+	second := New(2, 2, 0).acceptImage([]byte{0, 0, 0, 255}, 1, 1, 0, false)
 	if first.image.ID == 0 || second.image.ID == 0 || first.image.ID == second.image.ID {
 		t.Fatalf("image IDs = %d and %d", first.image.ID, second.image.ID)
 	}

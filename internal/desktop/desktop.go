@@ -117,8 +117,9 @@ const (
 // Typed is the character the press types with the modifiers held ("A" for Shift
 // and a, "!" for Shift and 1 on a US layout), zero when it is the Rune or the
 // system cannot say. A backend that names characters (VNC) sends it instead of
-// the Rune; a backend that names keys (RDP) ignores it, the remote applies the
-// modifiers itself.
+// the Rune. A backend that names keys (RDP) sends a scancode for a character
+// that has a key of its own and leaves the modifiers to the remote, and Typed
+// for a character it sends as a Unicode event, which the remote types as it is.
 //
 // Repeat marks a press that repeats a key the remote already has down: the
 // local system's auto-repeat. A backend whose server repeats a held key by
@@ -130,6 +131,16 @@ type KeyEvent struct {
 	Typed  rune
 	Down   bool
 	Repeat bool
+}
+
+// LockKeys is which of this computer's lock keys are on. A lock key stays on
+// after it is released, so the remote system cannot follow the keys it is sent:
+// a protocol that carries the state (RDP) is told, and applies it, so that both
+// keyboards type the same case and the keypad types the same digits.
+type LockKeys struct {
+	CapsLock   bool
+	NumLock    bool
+	ScrollLock bool
 }
 
 // Info describes a connection for display.
@@ -203,6 +214,19 @@ type Session interface {
 	SetActive(active bool)
 	// Close ends the connection. It is safe to call more than once.
 	Close() error
+}
+
+// LockKeySynchronizer is a Session whose protocol tells the remote system which
+// of this computer's lock keys are on (RDP; VNC has no such message and does not
+// implement it). The remote applies what it is told, so a session is given the
+// state when it opens and again whenever the keyboard may have changed while
+// the remote could not see it: the window regaining focus after another
+// application toggled a key.
+type LockKeySynchronizer interface {
+	Session
+	// SyncLockKeys tells the remote system which of this computer's lock keys
+	// are on.
+	SyncLockKeys(keys LockKeys) error
 }
 
 // AccountSource is a Session whose server authenticated a system account and
@@ -521,6 +545,13 @@ type Options struct {
 	// happens when someone is already at the console is its decision, not the
 	// client's. VNC has no such session.
 	Console bool
+	// LockKeys is which of this computer's lock keys are on when the connection
+	// opens. A backend whose protocol carries the state (RDP) tells the remote
+	// system during the handshake, so a session that starts with Caps Lock on
+	// types capitals on both sides from the first key; a backend that has no
+	// such message (VNC) ignores it. The state is asked for again through
+	// LockKeySynchronizer while the session runs.
+	LockKeys LockKeys
 	// StandardSecurity makes an RDP connection use Standard RDP Security only,
 	// with no TLS and no NLA, for a server that offers nothing else or whose
 	// administrator chose that layer. Its traffic is encrypted from a server key
@@ -528,6 +559,12 @@ type Options struct {
 	// session; the backend reports the connection as not encrypted. VNC chooses
 	// its security types with the server and ignores this.
 	StandardSecurity bool
+	// AllowStandardSecurity lets an RDP connection that asks for TLS and NLA
+	// accept Standard RDP Security from a server that offers nothing else, as
+	// the Windows client does once its user agreed. A server that offers TLS
+	// is still connected with TLS. The backend reports a session that fell
+	// back as not encrypted.
+	AllowStandardSecurity bool
 	// TLSOnly makes an RDP connection use TLS without CredSSP.
 	TLSOnly bool
 	// LegacyTLS lets an RDP connection offer the TLS suites that use RSA key

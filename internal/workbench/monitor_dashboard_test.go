@@ -225,6 +225,7 @@ func TestDashboardCollectsWithoutTerminalSharesSourcesAndStopsIndependently(t *t
 func TestDashboardAuthenticationUsesExistingPromptWithoutTerminal(t *testing.T) {
 	s, f, _ := dashboardTestState(t)
 	f.status.Phase = sshconn.PhaseHostKeyPrompt
+	f.status.Prompt = 1
 	f.status.HostKey = sshconn.HostKeyInfo{Address: "192.168.1.10:22"}
 	createDashboard(t, s, "A")
 	s.Click(hitDashboardToggle)
@@ -251,6 +252,7 @@ func TestDashboardUsesTheHostsSavedPasswordAtASharedEndpoint(t *testing.T) {
 		}
 	}
 	f.status.Phase = sshconn.PhasePasswordPrompt
+	f.status.Prompt = 1
 	f.status.Attempt = 1
 	f.status.Endpoint = sshconn.Endpoint{Host: host.Address, Port: host.Port, User: host.User}
 	f.status.Questions = []sshconn.Question{{Secret: true}}
@@ -441,7 +443,7 @@ func TestDashboardWindowsCollectorReusesPowerShellAndEmbeddedDetails(t *testing.
 	s.hosts[0].System = sshconn.SystemWindows
 	f.status.System = sshconn.SystemWindows
 	f.streamCommand = func(ctx context.Context, cmd string, limit int, line func([]byte) bool) error {
-		if !strings.HasPrefix(cmd, `cmd.exe /d /s /c "echo `) {
+		if !strings.HasPrefix(cmd, `powershell.exe -NoLogo -NoProfile -NonInteractive -Command "`) {
 			t.Error("Windows host received Linux command")
 		}
 		line([]byte(`gop-stats-win-v1 {"cpu":25,"total":8589934592,"free":4294967296,"uptime":100,"networkAvailable":false,"cores":[{"id":"0","percent":25}],"meta":{"count":1,"kernel":"Windows","disks":[{"path":"C:\\","total":1000,"free":400}]}}`))
@@ -465,6 +467,7 @@ func TestDashboardExistingPasswordAndKeyDialogsFindDetachedConnections(t *testin
 		t.Run(fmt.Sprint(phase), func(t *testing.T) {
 			s, f, _ := dashboardTestState(t)
 			f.status.Phase = phase
+			f.status.Prompt = 1
 			f.status.IdentityPath = "test_key"
 			f.status.Questions = []sshconn.Question{{Text: "Password:", Secret: true}}
 			createDashboard(t, s, "A")

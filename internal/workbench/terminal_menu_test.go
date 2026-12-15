@@ -26,21 +26,23 @@ func rightClick(state *State, session *Session, x, y float32) gfx.EventResult {
 func TestRightClickOpensTheTerminalMenuAtThePointer(t *testing.T) {
 	state, _, _, _ := liveSession(t)
 	session, _ := state.sessionByIDPointer(state.activeSessionID)
+	// Leave room below the pointer so the menu does not clamp to the viewport.
+	viewport := gfx.Size{Width: 1400, Height: 1000}
 	var canvas gfx.Canvas
-	state.Paint(&canvas, gfx.Size{Width: 1400, Height: 900})
+	state.Paint(&canvas, viewport)
 	if _, ok := menuHit(&canvas, state, hitTerminalMenuCopy); ok {
 		t.Fatal("the menu is up before any click")
 	}
-	if result := rightClick(state, session, 400, 300); !result.Handled || !result.Repaint {
+	if result := rightClick(state, session, 400, 260); !result.Handled || !result.Repaint {
 		t.Fatalf("right click = %+v", result)
 	}
 	canvas = gfx.Canvas{}
-	state.Paint(&canvas, gfx.Size{Width: 1400, Height: 900})
+	state.Paint(&canvas, viewport)
 	copyItem, ok := menuHit(&canvas, state, hitTerminalMenuCopy)
 	if !ok {
 		t.Fatal("no menu after a right click")
 	}
-	if copyItem.Bounds.X < 400 || copyItem.Bounds.X > 420 || copyItem.Bounds.Y < 300 || copyItem.Bounds.Y > 320 {
+	if copyItem.Bounds.X < 400 || copyItem.Bounds.X > 420 || copyItem.Bounds.Y < 260 || copyItem.Bounds.Y > 280 {
 		t.Fatalf("menu starts at %+v, want at the pointer", copyItem.Bounds)
 	}
 	for _, id := range []gfx.ID{hitTerminalMenuPaste, hitTerminalMenuSelectAll, hitTerminalMenuClearScreen, hitTerminalMenuClear, hitTerminalMenuSplitRight, hitTerminalMenuSplitDown, hitTerminalMenuFiles} {

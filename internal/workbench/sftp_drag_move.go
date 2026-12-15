@@ -161,6 +161,9 @@ func (state *State) moveSFTPEntries(view *sftpView, sourceDir string, entries []
 	if view == nil || view.worker == nil || view.busy {
 		return false
 	}
+	if view.compression.blocksMove(false, sourceDir, entries, targetDir) {
+		return false
+	}
 	if !validFileMoveTarget(false, sourceDir, entries, targetDir) {
 		return false
 	}
@@ -214,6 +217,9 @@ type localMoveResult struct {
 // window thread, matching submitLocalDelete's async lifecycle.
 func (state *State) moveLocalEntries(view *sftpView, sourceDir string, entries []sftpclient.Entry, targetDir string) bool {
 	if view == nil || view.localBusy {
+		return false
+	}
+	if view.compression.blocksMove(true, sourceDir, entries, targetDir) {
 		return false
 	}
 	if !validFileMoveTarget(true, sourceDir, entries, targetDir) {
@@ -588,8 +594,8 @@ func (state *State) paintSFTPPanelDrag(canvas *gfx.Canvas, s *sftpPanelScratch, 
 				rowWidth = s.rowWidth
 			}
 			rect := gfx.Rect{
-				X:      body.X,
-				Y:      body.Y + float32(index)*sftpRowHeight - folder.scrollOffset,
+				X:      s.listRows.X,
+				Y:      s.listRows.Y + float32(index)*sftpRowHeight - folder.scrollOffset,
 				Width:  rowWidth,
 				Height: sftpRowHeight,
 			}

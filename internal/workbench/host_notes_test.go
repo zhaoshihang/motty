@@ -192,6 +192,60 @@ func TestHostNotesTooltipShowsInListAndGridViewsAndRespectsPrivacyMode(t *testin
 	}
 }
 
+func TestHostsPanelHoverShowsTagsAndNotes(t *testing.T) {
+	for _, test := range []struct {
+		name, tags, notes string
+		privacy, reorder  bool
+	}{
+		{name: "both", tags: "prod, api", notes: "Owner: ops\nPrimary"},
+		{name: "tags", tags: "prod, api"},
+		{name: "notes", notes: "Primary"},
+		{name: "empty"},
+		{name: "private", tags: "prod", notes: "Primary", privacy: true},
+		{name: "reorder", tags: "prod", notes: "Primary", reorder: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := hostsPanelFixture(t)
+			host := &state.hosts[0]
+			host.Tags, host.Notes = test.tags, test.notes
+			host.finish()
+			state.hostPrivacy.enabled, state.hostSort.enabled = test.privacy, test.reorder
+			view := hostSearchHeadlessView(t, state, panelWide)
+			row, ok := hostsPanelRowOf(state, host.Label)
+			if !ok {
+				t.Fatal("missing host row")
+			}
+			id := state.hostsPanel.tree.RowID(row)
+			hit, ok := hitByIDSnapshot(view.Snapshot().Hits, id)
+			if !ok {
+				t.Fatal("missing host hit")
+			}
+			if err := view.Move(hit.Bounds.X+hit.Bounds.Width/2, hit.Bounds.Y+hit.Bounds.Height/2); err != nil {
+				t.Fatal(err)
+			}
+			if err := view.Rest(); err != nil {
+				t.Fatal(err)
+			}
+			var lines []string
+			for _, text := range view.Snapshot().Texts {
+				if text.Layer == tooltipLayer {
+					lines = append(lines, text.Value)
+				}
+			}
+			rendered := strings.Join(lines, "\n")
+			if test.privacy || test.reorder || test.tags == "" && test.notes == "" {
+				if hit.Hint != "" || rendered != "" {
+					t.Fatalf("unexpected hint %q or tooltip %q", hit.Hint, rendered)
+				}
+				return
+			}
+			if !strings.Contains(rendered, test.tags) || !strings.Contains(rendered, test.notes) {
+				t.Fatalf("hover shows %q, want tags %q and notes %q", rendered, test.tags, test.notes)
+			}
+		})
+	}
+}
+
 func TestHostNotesCatalogExportImportDuplicateAndSearch(t *testing.T) {
 	state := newTestState(t, testOptions(t))
 	state.hosts[0].Notes = "Owner: Bob\nService: prometheus-node"
@@ -326,5 +380,63 @@ func TestHostNotesSteadyPaintIsAllocationFreeWithLongNotes(t *testing.T) {
 		state.Paint(&canvas, size)
 	}); allocations != 0 {
 		t.Fatalf("steady host list paint with long Notes allocated %v times", allocations)
+	}
+}
+
+func TestHostNotesColumnShowsFirstLineBeforeTheStatusAndHidesUnderPrivacyMode(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.hosts[0].Notes = "Owner: Alice\nRuns: api-gateway"
+	state.hosts[0].Tags = "prod"
+	state.hosts[1].Notes = "staging box"
+	state.syncVisible()
+
+	canvas, _ := paintAt(state, gfx.Size{Width: 1400, Height: 900})
+	var note, address gfx.Text
+	for _, painted := range canvas.Texts() {
+		switch painted.Value {
+		case "Owner: Alice":
+			note = painted
+		case "prod.example.com":
+			address = painted
+		}
+	}
+	if note.Value == "" {
+		t.Fatalf("the list did not paint the host notes column: %v", canvas.Texts())
+	}
+	if strings.Contains(note.Value, "Runs:") {
+		t.Fatalf("the notes column painted more than the first line: %q", note.Value)
+	}
+	var status gfx.Text
+	for _, painted := range canvas.Texts() {
+		if painted.Value == state.messages.HostStateIdle && painted.Bounds.Y == note.Bounds.Y {
+			status = painted
+			break
+		}
+	}
+	if address.Value == "" || note.Bounds.X <= address.Bounds.X {
+		t.Fatalf("notes at %+v do not follow the address at %+v", note.Bounds, address.Bounds)
+	}
+	if status.Value == "" || note.Bounds.X+note.Bounds.Width > status.Bounds.X {
+		t.Fatalf("notes %+v run into the status %+v", note.Bounds, status.Bounds)
+	}
+	if note.Bounds.Y != address.Bounds.Y || note.Bounds.Y != status.Bounds.Y {
+		t.Fatalf("notes at y=%v, address at %v, status at %v: the row's columns are not on one line",
+			note.Bounds.Y, address.Bounds.Y, status.Bounds.Y)
+	}
+
+	state.hostPrivacy.enabled = true
+	_, texts := paintAt(state, gfx.Size{Width: 1400, Height: 900})
+	for _, text := range texts {
+		if text == "Owner: Alice" || text == "staging box" {
+			t.Fatalf("privacy mode painted host notes %q", text)
+		}
+	}
+
+	state.hostPrivacy.enabled = false
+	_, texts = paintAt(state, gfx.Size{Width: 800, Height: 700})
+	for _, text := range texts {
+		if text == "Owner: Alice" {
+			t.Fatal("a narrow window painted the notes column instead of keeping the other columns their room")
+		}
 	}
 }

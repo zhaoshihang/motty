@@ -107,36 +107,36 @@ const aboutTwoColumnMin = float32(460)
 // them. It takes the place of a row, so whatever follows it gets a hairline.
 func (page *settingsPage) tileBox(children func()) {
 	page.separator()
-	ui.Column(page.c).FillWidth().Pad(14).Gap(10).Children(children)
+	ui.Column().FillWidth().Pad(14).Gap(10).Children(children)
 }
 
 // pair places two tiles side by side, or one above the other when the page is
 // too narrow for two.
 func (page *settingsPage) pair(first, second func()) {
 	if page.width < aboutTwoColumnMin {
-		ui.Column(page.c).FillWidth().Gap(10).Children(func() {
+		ui.Column().FillWidth().Gap(10).Children(func() {
 			first()
 			second()
 		})
 		return
 	}
-	ui.Row(page.c).FillWidth().Gap(10).Children(func() {
-		ui.Column(page.c).Grow(1).Basis(0).Children(first)
-		ui.Column(page.c).Grow(1).Basis(0).Children(second)
+	ui.Row().FillWidth().Gap(10).Children(func() {
+		ui.Column().Grow(1).Basis(0).Children(first)
+		ui.Column().Grow(1).Basis(0).Children(second)
 	})
 }
 
 // factTile is one fact of the build: its name above its value.
 func (page *settingsPage) factTile(icon uint8, label, value string) {
-	c, pal := page.c, page.state.pal
-	tile := ui.Column(c).FillWidth().Height(60).PadSides(10, 12, 10, 12).Justify(ui.Center).Gap(3).Background(pal.surfaceSoft).Radius(radius.item)
+	pal := page.state.pal
+	tile := ui.Column().FillWidth().Height(60).PadSides(10, 12, 10, 12).Justify(ui.Center).Gap(3).Background(pal.surfaceSoft).Radius(radius.item)
 	page.matchAnchor(label, tile, 0)
 	tile.Children(func() {
-		ui.Row(c).Items(ui.Center).Gap(6).Children(func() {
-			ui.Icon(c, lucideIcons[icon]).Size(14, 14).Color(pal.muted).Shrink(0)
-			ui.Text(c, label).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(15)
+		ui.Row().Items(ui.Center).Gap(6).Children(func() {
+			ui.Icon(lucideIcons[icon]).Size(14, 14).Color(pal.muted).Shrink(0)
+			ui.Text(label).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(15)
 		})
-		ui.Text(c, value).Mono().FontSize(metrics.FontSizeM).Color(pal.text).LineHeight(19).Ellipsis()
+		ui.Text(value).Mono().FontSize(metrics.FontSizeM).Color(pal.text).LineHeight(19).Ellipsis()
 	})
 }
 
@@ -148,33 +148,33 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 	if state.settings.aboutCopied {
 		copyAction = m.About.CopiedAction
 	}
-	c := page.c
+
 	page.groups(func() {
 		page.group("", func() {
 			// The wordmark is a picture, so it keeps a slot the page paints
 			// once it is laid out, as the sidebar header does.
 			// A narrow page puts the copy button under the wordmark.
 			head := func() {
-				ui.Column(c).Grow(1).Children(func() {
-					page.add(settingsControl{kind: controlLogo, slot: ui.Slot(c).Size(lockupWidth, lockupHeight).Shrink(0)})
-					ui.Paragraph(c, m.About.Tagline, 2).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(16).MarginSides(6, 0, 0, 0)
+				ui.Column().Grow(1).Children(func() {
+					page.add(settingsControl{kind: controlLogo, slot: ui.Slot().Size(lockupWidth, lockupHeight).Shrink(0)})
+					ui.Paragraph(m.About.Tagline, 2).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(16).MarginSides(6, 0, 0, 0)
 				})
 			}
 			if page.width < aboutTwoColumnMin-120 {
-				ui.Column(c).FillWidth().MinHeight(96).PadSides(14, 18, 14, 18).Gap(10).Children(func() {
+				ui.Column().FillWidth().MinHeight(96).PadSides(14, 18, 14, 18).Gap(10).Children(func() {
 					head()
 					page.button(hitAboutCopyInfo, copyAction, aiButtonOutline, false).Shrink(0)
 				})
 				return
 			}
-			ui.Row(c).Height(96).PadX(18).Gap(16).Items(ui.Center).Children(func() {
+			ui.Row().Height(96).PadX(18).Gap(16).Items(ui.Center).Children(func() {
 				head()
 				page.button(hitAboutCopyInfo, copyAction, aiButtonOutline, false).Shrink(0)
 			})
 		})
 		page.group(m.About.InfoTitle, func() {
 			page.tileBox(func() {
-				ui.TextSelectionArea(c, &state.settings.aboutSelection).FillWidth().Gap(10).Children(func() {
+				ui.TextSelectionArea(&state.settings.aboutSelection).FillWidth().Gap(10).Children(func() {
 					page.pair(func() {
 						page.factTile(iconInfo, m.About.Version, facts.versionText)
 					}, func() {
