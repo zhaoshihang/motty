@@ -43,10 +43,13 @@ func (state *State) paintSFTPTransferDrop(canvas *gfx.Canvas, bounds gfx.Rect, l
 	if bounds.Height < 100 {
 		style.Size = 13
 		icon.Width, icon.Height = 16, 16
-		width := min(canvas.TextWidthWeight(label, style.Size, style.Weight), max(bounds.Width-44, 0))
+		maxText := max(bounds.Width-44, 0)
+		label = elide(canvas, label, style.Size, style.Weight, maxText)
+		width := min(canvas.TextWidthWeight(label, style.Size, style.Weight), maxText)
 		icon.X, icon.Y = bounds.X+(bounds.Width-24-width)/2, bounds.Y+(bounds.Height-16)/2
 		text = gfx.Rect{X: icon.X + 24, Y: bounds.Y + (bounds.Height-20)/2, Width: width, Height: 20}
 	} else {
+		target = elide(canvas, target, 12, gfx.WeightRegular, text.Width)
 		canvas.LabelCenter(target, gfx.Rect{X: text.X, Y: text.Y + 26, Width: text.Width, Height: 20}, gfx.TextStyle{Size: 12, Color: state.pal.muted})
 	}
 	paintIcon(canvas, glyph, icon, state.pal.muted)

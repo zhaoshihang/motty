@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -744,23 +745,79 @@ func (state *State) paintSFTPList(canvas *gfx.Canvas, s *sftpPanelScratch, sessi
 	}
 
 	if view.dropping {
-		// Where dropped files would go: the folder row they are over, or the folder.
-		target := body
-		if row := view.dropRow; row >= 0 && row < len(rows) {
-			target = gfx.Rect{
-				X: s.listRows.X, Y: s.listRows.Y + float32(row)*sftpRowHeight - folder.scrollOffset,
-				Width: s.rowWidth, Height: sftpRowHeight,
+		// Where dropped files would go: the pinned ".." parent row, the folder
+		// row under the pointer (clipped to the list viewport), or the current
+		// folder itself.
+		switch row := view.dropRow; {
+		case row == sftpDropParentRow && s.parentRow.Valid():
+			if rect := s.parentRow.Rect(); rect.Width > 0 && rect.Height > 0 {
+				name := ".."
+				if parent := view.sidebarParentDirectory(); parent != "" {
+					name = ".. (" + sftpDropDirBase(local, parent) + ")"
+				}
+				label, glyph := state.sftpDropRowOverlayLabel(local, name)
+				state.paintSFTPDropOverlayWithIcon(canvas, rect, label, glyph)
+				break
 			}
-		}
-		if local {
-			state.paintSFTPDropOverlayWithIcon(canvas, target, state.messages.SFTPWindow.DropCopyHint, iconCopy)
-		} else {
-			state.paintSFTPDropOverlay(canvas, target, state.messages.Tools.DropUploadHint)
+			fallthrough
+		case row >= 0 && row < len(rows):
+			if row >= 0 && row < len(rows) {
+				target := gfx.Rect{
+					X: s.listRows.X, Y: s.listRows.Y + float32(row)*sftpRowHeight - folder.scrollOffset,
+					Width: s.rowWidth, Height: sftpRowHeight,
+				}
+				label, glyph := state.sftpDropRowOverlayLabel(local, view.displayFilename(rows[row].entry.Name))
+				canvas.Clip(body)
+				state.paintSFTPDropOverlayWithIcon(canvas, target, label, glyph)
+				canvas.Unclip()
+				break
+			}
+			fallthrough
+		default:
+			if local {
+				state.paintSFTPTransferDrop(canvas, body, state.messages.SFTPWindow.DropCopyHint, folder.path, iconCopy)
+			} else {
+				state.paintSFTPTransferDrop(canvas, body, state.messages.Tools.DropUploadHint, folder.path, iconSFTPUpload)
+			}
 		}
 	}
 	if view.marquee.folder == folder {
 		view.marquee.paintBand(canvas, body, pal.accent)
 	}
+}
+
+func (state *State) sftpDropRowOverlayLabel(local bool, targetName string) (string, uint8) {
+	if local {
+		if targetName != "" {
+			return state.messages.SFTPWindow.DropCopyHint + " · " + targetName, iconCopy
+		}
+		return state.messages.SFTPWindow.DropCopyHint, iconCopy
+	}
+	if targetName != "" {
+		return fmt.Sprintf(state.messages.Tools.DropTerminalUploadFmt, targetName), iconSFTPUpload
+	}
+	return state.messages.Tools.DropUploadHint, iconSFTPUpload
+}
+
+func sftpDropDirBase(local bool, dir string) string {
+	if dir == "" {
+		return ""
+	}
+	var base string
+	if local {
+		clean := filepath.Clean(dir)
+		base = filepath.Base(clean)
+		if base == "" || base == "." || base == string(filepath.Separator) {
+			return clean
+		}
+		return base
+	}
+	clean := path.Clean(dir)
+	base = path.Base(clean)
+	if base == "" || base == "." || base == "/" {
+		return clean
+	}
+	return base
 }
 
 // afterSFTPListChoice reports a choice the List delivered: the count, and the

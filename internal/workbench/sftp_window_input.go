@@ -433,13 +433,16 @@ func (w *sftpWindow) dropTargetSide(side int, x, y float32) (target string, row 
 	}
 	local := tab.isLocal()
 	target = folder.path
-	index := int((y - w.ui.listRows[side].Y + w.ui.offset[side]) / sftpRowHeight)
-	if index >= 0 && index < len(folder.rows) && folder.rows[index].entry.IsDir() && !folder.rows[index].entry.LinkBroken {
-		row = index
-		if local {
-			target = filepath.Join(target, folder.rows[index].entry.Name)
-		} else {
-			target = path.Join(target, folder.rows[index].entry.Name)
+	rows := w.ui.listRows[side]
+	if rows.Width > 0 && rows.Height > 0 && x >= rows.X && x < rows.X+rows.Width && y >= rows.Y && y < rows.Y+rows.Height {
+		index := int(math.Floor(float64(y-rows.Y+w.ui.offset[side]) / float64(sftpRowHeight)))
+		if index >= 0 && index < len(folder.rows) && folder.rows[index].entry.IsDir() && !folder.rows[index].entry.LinkBroken {
+			row = index
+			if local {
+				target = filepath.Join(target, folder.rows[index].entry.Name)
+			} else {
+				target = path.Join(target, folder.rows[index].entry.Name)
+			}
 		}
 	}
 	valid = true
@@ -470,7 +473,10 @@ func (w *sftpWindow) sameSideMoveTarget(x, y float32) sftpMoveTarget {
 	}
 	if pointInRect(x, y, w.ui.list[side]) {
 		rows := w.ui.listRows[side]
-		index := int((y - rows.Y + w.ui.offset[side]) / sftpRowHeight)
+		if rows.Width <= 0 || rows.Height <= 0 || x < rows.X || x >= rows.X+rows.Width || y < rows.Y || y >= rows.Y+rows.Height {
+			return sftpMoveTarget{}
+		}
+		index := int(math.Floor(float64(y-rows.Y+w.ui.offset[side]) / float64(sftpRowHeight)))
 		if index >= 0 && index < len(folder.rows) {
 			entry := folder.rows[index].entry
 			if entry.IsDir() && !entry.LinkBroken {

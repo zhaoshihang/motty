@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -257,5 +258,271 @@ func TestDroppingARecordingOutsideTerminalsStillPlaysIt(t *testing.T) {
 	}
 	if state.modal != modalRecordingPlayback || state.playback == nil || state.playback.title != "demo" {
 		t.Fatalf("playback modal=%v play=%+v", state.modal, state.playback)
+	}
+}
+
+func TestSidebarFolderDropIgnoresOpenTransferCenterBackdrop(t *testing.T) {
+	state, session, _, remote := openTestSFTP(t)
+	view := session.files
+	state.openTransferCenterForQueued()
+
+	var canvas gfx.Canvas
+	size := gfx.Size{Width: 1400, Height: 900}
+	state.Paint(&canvas, size)
+	if !state.transfers.open {
+		t.Fatal("transfer center popover did not stay open")
+	}
+
+	docsRow := sftpRowIndex(t, view, "docs")
+	notesRow := sftpRowIndex(t, view, "notes.txt")
+	rowsRect := state.chrome.sftpPanel.listRows
+	docsX := rowsRect.X + 40
+	docsY := rowsRect.Y + float32(docsRow)*sftpRowHeight + sftpRowHeight/2
+
+	// Confirm the open Transfer Center popover actually registered a full-window
+	// dismiss backdrop over the sidebar row, reproducing the real HitTest hijack.
+	backdropCoversRow := false
+	for _, hit := range canvas.Hits() {
+		if hit.ID == hitTransfersDismiss && hit.Backdrop && pointInRect(docsX, docsY, hit.Bounds) {
+			backdropCoversRow = true
+			break
+		}
+	}
+	if !backdropCoversRow {
+		t.Fatal("expected hitTransfersDismiss backdrop to cover the sidebar row")
+	}
+
+	source := filepath.Join(t.TempDir(), "bundle")
+	if err := os.MkdirAll(filepath.Join(source, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "nested", "hello.txt"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	over := gfx.FileDropEvent{
+		Phase: gfx.FileDropOver, X: docsX, Y: docsY, Target: hitTransfersDismiss, Paths: []string{source},
+	}
+	if result := state.FileDrop(over); !result.Handled || !view.dropping || view.dropRow != docsRow {
+		t.Fatalf("folder hover over backdrop: result=%+v dropping=%v dropRow=%d want %d", result, view.dropping, view.dropRow, docsRow)
+	}
+	canvas = gfx.Canvas{}
+	state.Paint(&canvas, size)
+	wantOverlay := fmt.Sprintf(state.messages.Tools.DropTerminalUploadFmt, "docs")
+	foundOverlay := false
+	for _, txt := range canvas.Texts() {
+		if txt.Value == wantOverlay {
+			foundOverlay = true
+			break
+		}
+	}
+	if !foundOverlay {
+		t.Fatalf("sidebar row drop overlay did not name target folder %q", wantOverlay)
+	}
+
+	drop := over
+	drop.Phase = gfx.FileDropDrop
+	if result := state.FileDrop(drop); !result.Handled || view.dropping {
+		t.Fatalf("folder drop over backdrop: result=%+v dropping=%v", result, view.dropping)
+	}
+	waitSFTP(t, state, session, func(v *sftpView) bool {
+		return len(v.transfers) == 1 && v.transfers[0].State == sftpclient.TransferCompleted
+	})
+
+	remote.mu.Lock()
+	inDocs := string(remote.files["/home/test/docs/bundle/nested/hello.txt"])
+	inParent := string(remote.files["/home/test/bundle/nested/hello.txt"])
+	remote.mu.Unlock()
+	if inDocs != "payload" || inParent != "" {
+		t.Fatalf("uploaded folder misdirected: inDocs=%q inParent=%q", inDocs, inParent)
+	}
+
+	// Dropping onto a regular file row while the backdrop is open targets the
+	// current folder and shows its path in the overlay.
+	notesY := rowsRect.Y + float32(notesRow)*sftpRowHeight + sftpRowHeight/2
+	fileOver := gfx.FileDropEvent{
+		Phase: gfx.FileDropOver, X: docsX, Y: notesY, Target: hitTransfersDismiss,
+	}
+	if result := state.FileDrop(fileOver); !result.Handled || !view.dropping || view.dropRow != sftpDropCurrentDir {
+		t.Fatalf("file row hover: result=%+v dropping=%v dropRow=%d want %d", result, view.dropping, view.dropRow, sftpDropCurrentDir)
+	}
+	canvas = gfx.Canvas{}
+	state.Paint(&canvas, size)
+	foundPath := false
+	for _, txt := range canvas.Texts() {
+		if txt.Value == "/home/test" {
+			foundPath = true
+			break
+		}
+	}
+	if !foundPath {
+		t.Fatal("current-directory drop overlay did not display /home/test")
+	}
+
+	// Dropping directly onto the visible Transfer Center card itself must not
+	// pass through to the panel behind it.
+	if surface := state.transfers.surface; surface.Width > 0 && surface.Height > 0 {
+		cardOver := gfx.FileDropEvent{
+			Phase: gfx.FileDropOver, X: surface.X + surface.Width/2, Y: surface.Y + surface.Height/2, Target: hitTransfersDismiss,
+		}
+		if result := state.FileDrop(cardOver); result.Handled || view.dropping {
+			t.Fatalf("drop over visible transfer card passed through: result=%+v dropping=%v", result, view.dropping)
+		}
+	}
+}
+
+func TestSidebarFolderDropTargetsParentRowScrollAndSkipsBrokenSymlinks(t *testing.T) {
+	state, session, _, remote := openTestSFTP(t)
+	remote.mu.Lock()
+	remote.entries["/home"] = []os.FileInfo{
+		workbenchFileInfo{name: "test", mode: os.ModeDir | 0o755},
+	}
+	remote.mu.Unlock()
+	view := session.files
+	state.openTransferCenterForQueued()
+
+	var canvas gfx.Canvas
+	size := gfx.Size{Width: 1400, Height: 900}
+	state.Paint(&canvas, size)
+
+	// 1. Pinned ".." parent row accepts external drops (even when hit-testing
+	// returns hitTransfersDismiss) and uploads into the parent directory.
+	parentRect := state.chrome.sftpPanel.parentRow.Rect()
+	if parentRect.Width <= 0 || parentRect.Height <= 0 {
+		t.Fatalf("expected visible parent row rect, got %+v", parentRect)
+	}
+	px, py := parentRect.X+20, parentRect.Y+parentRect.Height/2
+	parentOver := gfx.FileDropEvent{Phase: gfx.FileDropOver, X: px, Y: py, Target: hitTransfersDismiss}
+	if result := state.FileDrop(parentOver); !result.Handled || !view.dropping || view.dropRow != sftpDropParentRow {
+		t.Fatalf("parent row hover: result=%+v dropping=%v dropRow=%d want %d", result, view.dropping, view.dropRow, sftpDropParentRow)
+	}
+	canvas = gfx.Canvas{}
+	state.Paint(&canvas, size)
+	wantParent := fmt.Sprintf(state.messages.Tools.DropTerminalUploadFmt, ".. (home)")
+	foundParent := false
+	for _, txt := range canvas.Texts() {
+		if txt.Value == wantParent {
+			foundParent = true
+			break
+		}
+	}
+	if !foundParent {
+		t.Fatalf("parent row drop overlay did not show %q", wantParent)
+	}
+
+	upFolder := filepath.Join(t.TempDir(), "updir")
+	if err := os.MkdirAll(upFolder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upFolder, "a.txt"), []byte("up"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parentDrop := parentOver
+	parentDrop.Phase = gfx.FileDropDrop
+	parentDrop.Paths = []string{upFolder}
+	if result := state.FileDrop(parentDrop); !result.Handled {
+		t.Fatalf("parent row drop failed: %+v", result)
+	}
+	waitSFTP(t, state, session, func(v *sftpView) bool {
+		return len(v.transfers) == 1 && v.transfers[0].State == sftpclient.TransferCompleted
+	})
+	remote.mu.Lock()
+	inParent := string(remote.files["/home/updir/a.txt"])
+	remote.mu.Unlock()
+	if inParent != "up" {
+		t.Fatalf("parent row drop did not upload to /home/updir/a.txt, got %q", inParent)
+	}
+
+	// 2. Broken symlink directory is not targeted as a subfolder.
+	docsRow := sftpRowIndex(t, view, "docs")
+	view.rows[docsRow].entry.LinkBroken = true
+	rowsRect := state.chrome.sftpPanel.listRows
+	brokenOver := gfx.FileDropEvent{
+		Phase: gfx.FileDropOver, X: rowsRect.X + 20, Y: rowsRect.Y + float32(docsRow)*sftpRowHeight + sftpRowHeight/2, Target: hitTransfersDismiss,
+	}
+	if result := state.FileDrop(brokenOver); !result.Handled || view.dropRow != sftpDropCurrentDir {
+		t.Fatalf("broken symlink dir targeted: result=%+v dropRow=%d", result, view.dropRow)
+	}
+	view.rows[docsRow].entry.LinkBroken = false
+
+	// 3. Scrolled list resolves the row under the pointer using scrollOffset.
+	view.rows = make([]sftpRow, 20)
+	for i := range view.rows {
+		view.rows[i] = sftpRow{entry: sftpclient.Entry{Name: fmt.Sprintf("dir-%02d", i), Mode: os.ModeDir | 0o755}}
+	}
+	view.scrollOffset = 5 * sftpRowHeight
+	scrollY := rowsRect.Y + 2*sftpRowHeight + sftpRowHeight/2
+	if got := state.dropFolderRow(view, gfx.FileDropEvent{X: rowsRect.X + 20, Y: scrollY, Target: hitTransfersDismiss}); got != 7 {
+		t.Fatalf("scrolled dropFolderRow = %d, want 7", got)
+	}
+
+	// 4. Top marquee gutter above row 0 (at root with no ".." row) targets the
+	// current directory rather than truncating a negative offset to row 0.
+	view.path = "/"
+	view.scrollOffset = 0
+	state.Paint(&gfx.Canvas{}, size)
+	rowsRect = state.chrome.sftpPanel.listRows
+	bodyRect := state.chrome.sftpPanel.listSlot.Rect()
+	if rowsRect.Y <= bodyRect.Y {
+		t.Fatalf("expected top marquee gutter at root: body=%+v rows=%+v", bodyRect, rowsRect)
+	}
+	gutterY := bodyRect.Y + (rowsRect.Y-bodyRect.Y)/2
+	if got := state.dropFolderRow(view, gfx.FileDropEvent{X: rowsRect.X + 20, Y: gutterY, Target: hitTransfersDismiss}); got != sftpDropCurrentDir {
+		t.Fatalf("top gutter dropFolderRow = %d, want %d", got, sftpDropCurrentDir)
+	}
+}
+
+func TestSFTPWindowDropTopGutterDoesNotTargetFirstFolder(t *testing.T) {
+	state, w, remote, host, _ := dualSFTPFixture(t, 1)
+	remote.mu.Lock()
+	remote.entries["/home"] = []os.FileInfo{
+		workbenchFileInfo{name: "test", mode: os.ModeDir | 0o755},
+	}
+	remote.entries["/"] = []os.FileInfo{
+		workbenchFileInfo{name: "home", mode: os.ModeDir | 0o755},
+	}
+	remote.mu.Unlock()
+	view := host.windows[0].view
+	remoteSide := sideIndex(false)
+
+	// Navigate to "/" so there is no ".." parent row and the list has its top
+	// marquee gutter above row 0.
+	up := dualHit(t, view, sftpWindowUp[remoteSide])
+	if err := view.Click(up.X+up.Width/2, up.Y+up.Height/2); err != nil {
+		t.Fatal(err)
+	}
+	dualWait(t, state, w, view, func() bool { return !w.testRemoteView().busy && w.folder(false).path == "/home" })
+	up = dualHit(t, view, sftpWindowUp[remoteSide])
+	if err := view.Click(up.X+up.Width/2, up.Y+up.Height/2); err != nil {
+		t.Fatal(err)
+	}
+	dualWait(t, state, w, view, func() bool { return !w.testRemoteView().busy && w.folder(false).path == "/" })
+
+	folder := w.folder(false)
+	if len(folder.rows) == 0 || !folder.rows[0].entry.IsDir() {
+		t.Fatalf("expected directory at row 0 of /, got %+v", folder.rows)
+	}
+	listRect := w.ui.list[remoteSide]
+	rowsRect := w.ui.listRows[remoteSide]
+	if rowsRect.Y <= listRect.Y {
+		t.Fatalf("expected top gutter above listRows: list=%+v rows=%+v", listRect, rowsRect)
+	}
+	gutterX := rowsRect.X + 20
+	gutterY := listRect.Y + (rowsRect.Y-listRect.Y)/2
+
+	target, row, valid := w.dropTargetSide(remoteSide, gutterX, gutterY)
+	if !valid || row != -1 || target != "/" {
+		t.Fatalf("top gutter dropTargetSide = (%q, %d, %v), want (\"/\", -1, true)", target, row, valid)
+	}
+
+	w.drag = sftpWindowDrag{
+		active:    true,
+		fromSide:  remoteSide,
+		fromTabID: w.visibleTabOn(remoteSide).id,
+		sourceDir: "/",
+		entries:   []sftpclient.Entry{{Name: "other.txt", Mode: 0o644}},
+	}
+	if move := w.sameSideMoveTarget(gutterX, gutterY); move.kind != sftpMoveTargetNone {
+		t.Fatalf("top gutter sameSideMoveTarget = %+v, want none", move)
 	}
 }

@@ -70,7 +70,9 @@ func (state *State) paintSFTPDropOverlayWithIcon(canvas *gfx.Canvas, bounds gfx.
 		// A folder row has room for a single centered icon-and-label line.
 		textStyle.Size = 13
 		icon.Width, icon.Height = 16, 16
-		width := min(canvas.TextWidthWeight(label, textStyle.Size, textStyle.Weight), max(bounds.Width-44, 0))
+		maxText := max(bounds.Width-44, 0)
+		label = elide(canvas, label, textStyle.Size, textStyle.Weight, maxText)
+		width := min(canvas.TextWidthWeight(label, textStyle.Size, textStyle.Weight), maxText)
 		icon.X = bounds.X + (bounds.Width-icon.Width-8-width)/2
 		icon.Y = bounds.Y + (bounds.Height-icon.Height)/2
 		text = gfx.Rect{X: icon.X + icon.Width + 8, Y: bounds.Y + (bounds.Height-20)/2, Width: width, Height: 20}
@@ -119,20 +121,68 @@ func (state *State) dropPanel(x, y float32) *sftpView {
 	return view
 }
 
-// dropFolderRow is the row of a folder under the pointer, or -1.
-func (state *State) dropFolderRow(view *sftpView, target gfx.ID) int {
-	// The panel is part of the workbench page, so the drop target is already the
-	// row's window identity.
+const (
+	// sftpDropCurrentDir targets the folder currently displayed in the sidebar.
+	sftpDropCurrentDir = -1
+	// sftpDropParentRow targets the pinned ".." parent folder row above the list.
+	sftpDropParentRow = -2
+)
+
+// dropFolderRow resolves the drop target inside view's active folder:
+// a subfolder row index (>= 0), sftpDropParentRow (-2) for the pinned ".." row,
+// or sftpDropCurrentDir (-1) for the current directory itself.
+//
+// An explicit list-row or parent-row hit target is honored first. When the hit
+// target is something else (for example, a full-window popover dismiss backdrop
+// from the open Transfer Center card, or an elevated drop without hover), the
+// pointer coordinates are resolved against the painted panel layout so the drop
+// still lands in the folder row under the cursor.
+func (state *State) dropFolderRow(view *sftpView, event gfx.FileDropEvent) int {
 	folder := view.active()
-	index, listRow := folder.listRow(target)
-	if !listRow {
-		if target.Scope() != hitSFTPEntryList {
-			return -1
-		}
-		index = folder.first + item(target)
+	if folder.searching() {
+		return sftpDropCurrentDir
 	}
-	if folder.searching() || index < 0 || index >= len(folder.rows) || !folder.rows[index].entry.IsDir() {
-		return -1
+	target := event.Target
+	if target == hitSFTPParentRow {
+		if view.sidebarParentDirectory() != "" {
+			return sftpDropParentRow
+		}
+		return sftpDropCurrentDir
+	}
+	if index, listRow := folder.listRow(target); listRow {
+		return sftpDropDirRow(folder, index)
+	}
+	if target.Scope() == hitSFTPEntryList {
+		return sftpDropDirRow(folder, folder.first+item(target))
+	}
+	s := &state.chrome.sftpPanel
+	if s.view != view {
+		return sftpDropCurrentDir
+	}
+	if view.sidebarParentDirectory() != "" && s.parentRow.Valid() {
+		if rect := s.parentRow.Rect(); rect.Width > 0 && rect.Height > 0 && pointInRect(event.X, event.Y, rect) {
+			return sftpDropParentRow
+		}
+	}
+	body := s.listSlot.Rect()
+	rows := s.listRows
+	if body.Width <= 0 || body.Height <= 0 || rows.Width <= 0 || rows.Height <= 0 || !pointInRect(event.X, event.Y, body) {
+		return sftpDropCurrentDir
+	}
+	if event.X < rows.X || event.X >= rows.X+rows.Width || event.Y < rows.Y || event.Y >= rows.Y+rows.Height {
+		return sftpDropCurrentDir
+	}
+	index := int(math.Floor(float64(event.Y-rows.Y+folder.scrollOffset) / float64(sftpRowHeight)))
+	return sftpDropDirRow(folder, index)
+}
+
+func sftpDropDirRow(folder *sftpFolder, index int) int {
+	if index < 0 || index >= len(folder.rows) {
+		return sftpDropCurrentDir
+	}
+	entry := folder.rows[index].entry
+	if !entry.IsDir() || entry.LinkBroken {
+		return sftpDropCurrentDir
 	}
 	return index
 }
@@ -208,7 +258,7 @@ func (state *State) fileDropOnDetachedFilesPanel(event gfx.FileDropEvent) gfx.Ev
 	}
 	if event.Phase == gfx.FileDropOver {
 		if view := state.dropPanel(event.X, event.Y); view != nil {
-			row := state.dropFolderRow(view, event.Target)
+			row := state.dropFolderRow(view, event)
 			changed := !view.dropping || view.dropRow != row
 			view.dropping, view.dropRow = true, row
 			others := state.clearDropExcept(view)
@@ -226,7 +276,12 @@ func (state *State) fileDropOnDetachedFilesPanel(event gfx.FileDropEvent) gfx.Ev
 func (state *State) applyFileDropToPanel(view *sftpView, event gfx.FileDropEvent) gfx.EventResult {
 	folder := view.active()
 	targetDir := folder.path
-	if row := state.dropFolderRow(view, event.Target); row >= 0 {
+	switch row := state.dropFolderRow(view, event); {
+	case row == sftpDropParentRow:
+		if parent := view.sidebarParentDirectory(); parent != "" {
+			targetDir = parent
+		}
+	case row >= 0:
 		targetDir = joinSFTPPath(view.local, folder.path, folder.rows[row].entry.Name)
 	}
 	if view.local {
@@ -274,10 +329,13 @@ func (state *State) fileDropOnPage(event gfx.FileDropEvent) gfx.EventResult {
 	if result, handled := state.sftpTabFileDrop(event); handled {
 		return result
 	}
+	if state.transfers.open && state.transfers.surface.Width > 0 && pointInRect(event.X, event.Y, state.transfers.surface) {
+		return gfx.EventResult{Repaint: state.clearDrop()}
+	}
 	switch event.Phase {
 	case gfx.FileDropOver:
 		if view := state.dropPanel(event.X, event.Y); view != nil {
-			row := state.dropFolderRow(view, event.Target)
+			row := state.dropFolderRow(view, event)
 			changed := !view.dropping || view.dropRow != row
 			view.dropping, view.dropRow = true, row
 			others := state.clearDropExcept(view)

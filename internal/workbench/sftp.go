@@ -270,7 +270,7 @@ type sftpView struct {
 	// a file tab all open it for the view's folders.
 	bookmark sftpBookmarkEditor
 	dropping bool // files are being dragged over the panel
-	dropRow  int  // the folder row they are over, or -1
+	dropRow  int  // subfolder row index, sftpDropParentRow, or sftpDropCurrentDir
 	// columnDragging and columnDrag are the divider of this panel the pointer
 	// holds; columnFitPending asks the next paint to fit that divider's left
 	// column to its content after a double click.
