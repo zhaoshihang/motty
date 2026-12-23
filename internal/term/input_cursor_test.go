@@ -1,6 +1,9 @@
 package term
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 const inputMarkA, inputMarkB, inputMarkC = "\x1b]133;A;motty=t\a", "\x1b]133;B;motty=t\a", "\x1b]133;C;motty=t\a"
 
@@ -118,10 +121,17 @@ func TestInputMoveSkipsPaddingBeforeWideCharacterWrap(t *testing.T) {
 
 func TestInputMoveRefusesWhatItCannotPlace(t *testing.T) {
 	click := Position{Row: 0, Column: 4}
-	// A line that ends with a hard newline is not one editable line.
-	term := promptTerminal(40, "\x1b[?2004hecho \\\r\n> more")
+	// A continuation prompt (PS2) is not part of the editable input: the shell
+	// leaves bracketed paste mode before printing it, in either order.
+	term := promptTerminal(40, "\x1b[?2004hecho \\")
+	term.Write([]byte("\x1b[?2004l\r\r\n> \x1b[K\x1b[?2004hmore"))
 	if _, ok := term.InputMove(click); ok {
-		t.Error("moved across a hard line break")
+		t.Error("moved across a PS2 continuation from a hard line break")
+	}
+	term = promptTerminal(40, "\x1b[?2004hecho \\")
+	term.Write([]byte("\r\n\x1b[?2004l\r\x1b[?2004h> more"))
+	if _, ok := term.InputMove(click); ok {
+		t.Error("moved across a PS2 continuation echoed before the mode switch")
 	}
 	// A command is running.
 	term = promptTerminal(40, "sleep 9")
@@ -400,6 +410,107 @@ func TestInputMoveMatchesTheEditBufferOfAZshPaste(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestInputMoveMatchesTheEditBufferOfARecalledHistoryEntry(t *testing.T) {
+	const prompt = 2
+	lines := []string{
+		"curl 'https://example.com/api/v1/test' \\",
+		"  -H 'Content-Type: application/json' \\",
+		"  -b 'sessionid=xxxxxx; path=/'",
+	}
+	// The line editor repaints a recalled entry across rows without another
+	// bracketed paste: zsh joins rows with CR CR LF, bash with CR LF CR.
+	for _, tc := range []struct {
+		name string
+		echo string
+	}{
+		{"zsh", zshEcho(lines)},
+		{"bash", strings.Join(lines, "\r\n\r")},
+	} {
+		screen := promptTerminal(60, "\x1b[?2004h")
+		screen.Write([]byte(tc.echo))
+		cursor, _ := bufferOffset(lines, prompt, len(lines)-1, len(lines[len(lines)-1]))
+		for r := 0; r < len(lines)+1; r++ {
+			for c := 0; c < 30; c++ {
+				want, inside := bufferOffset(lines, prompt, r, c)
+				got, ok := screen.InputMove(Position{Row: r, Column: c})
+				if !inside {
+					if ok {
+						t.Errorf("%s: click (%d,%d) outside the buffer moved %d", tc.name, r, c, got)
+					}
+					continue
+				}
+				if !ok || got != want-cursor {
+					t.Errorf("%s: click (%d,%d) = %d, %v; want %d", tc.name, r, c, got, ok, want-cursor)
+				}
+			}
+		}
+		// Editing from a row above the last still reaches the rows below it.
+		screen.Write([]byte("\x1b[1;" + itoa(prompt+1) + "H"))
+		if got, ok := screen.InputMove(Position{Row: 1, Column: 2}); !ok || got != len(lines[0])+1+2 {
+			t.Errorf("%s: click on a later row after moving up = %d, %v; want %d", tc.name, got, ok, len(lines[0])+1+2)
+		}
+	}
+}
+
+func TestInputMoveMatchesTheEditBufferWhenRecallLeavesCursorOnFirstRow(t *testing.T) {
+	const prompt = 2
+	lines := []string{
+		"curl 'https://example.com/api/v1/test' \\",
+		"  -H 'Content-Type: application/json' \\",
+		"  -b 'sessionid=xxxxxx; path=/'",
+	}
+	// zsh's up-line-or-beginning-search, the default Up binding in Oh My Zsh,
+	// recalls a multiline entry and calls end-of-line on the first row, leaving
+	// the cursor there while the rows below still belong to the edit buffer.
+	end := prompt + len(lines[0])
+	screen := promptTerminal(60, "\x1b[?2004h")
+	screen.Write([]byte(zshEcho(lines) + "\x1b[1;" + itoa(end+1) + "H"))
+	cursor, _ := bufferOffset(lines, prompt, 0, end)
+	check := func(t *testing.T, screen *Terminal, cursor int) {
+		t.Helper()
+		for r := 0; r < len(lines)+1; r++ {
+			for c := 0; c < 30; c++ {
+				want, inside := bufferOffset(lines, prompt, r, c)
+				got, ok := screen.InputMove(Position{Row: r, Column: c})
+				if !inside {
+					if ok {
+						t.Errorf("click (%d,%d) outside the buffer moved %d", r, c, got)
+					}
+					continue
+				}
+				if !ok || got != want-cursor {
+					t.Errorf("click (%d,%d) = %d, %v; want %d", r, c, got, ok, want-cursor)
+				}
+			}
+		}
+	}
+	check(t, screen, cursor)
+
+	// Syntax highlighting repaints the input row first, then the rows below it
+	// again, and only then returns the cursor to the first row.
+	screen = promptTerminal(60, "\x1b[?2004h")
+	screen.Write([]byte(zshEcho(lines) + "\x1b[1;" + itoa(end+1) + "H"))
+	screen.Write([]byte("\x1b[1;3H" + lines[0] + "\x1b[2;1H" + lines[1] + "\x1b[3;1H" + lines[2] + "\x1b[1;" + itoa(end+1) + "H"))
+	check(t, screen, cursor)
+}
+
+func TestInputMoveIgnoresCompletionRowsBelowTheInput(t *testing.T) {
+	screen := promptTerminal(40, "\x1b[?2004hecho /tmp/alp")
+	// zsh prints the completion list below the input, then brings the cursor
+	// back up to the line being edited.
+	screen.Write([]byte("\r\r\n\x1b[Jalpha  alpine  alps\x1b[A\x1b[0m\r\x1b[2Cecho /tmp/alp\x1b[K"))
+	if _, ok := screen.InputMove(Position{Row: 1, Column: 2}); ok {
+		t.Error("moved onto a completion list row below the input")
+	}
+	// Readline prints the list without erasing below it, then repaints its
+	// prompt and input line over the list.
+	screen = promptTerminal(40, "\x1b[?2004hecho /tmp/alp")
+	screen.Write([]byte("\r\r\nalpha  alpine\r\n\r\x1b[2A\x1b[2Cecho /tmp/alp\x1b[K"))
+	if _, ok := screen.InputMove(Position{Row: 1, Column: 2}); ok {
+		t.Error("moved onto a readline completion list row below the input")
 	}
 }
 

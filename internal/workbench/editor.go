@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"motty/internal/adb"
 	"motty/internal/desktop"
+	"motty/internal/desktop/rdp"
 	"strconv"
 	"strings"
 
@@ -24,6 +25,13 @@ import (
 // hostEditor holds the New Host dialog state: one text editor per field.
 // Keyboard focus belongs to the runtime; the dialog never tracks it.
 type hostEditor struct {
+	expect expectDraft
+	// sshDefaults are the Connection settings' defaults for the new SSH host
+	// being added: in the form while it is on SSH, out of it on another
+	// protocol. Nil when the form edits or copies a saved host.
+	sshDefaults *newSSHHostDefaults
+	// sshOverrides are the defaulted options the user changed on this form.
+	sshOverrides sshOverrides
 	// A new SSH host starts with the port from Connection settings.
 	// Loading an existing or copied host clears this override.
 	newSSHPort int
@@ -121,6 +129,7 @@ type hostEditor struct {
 	forwardX11 bool
 	// agentForward is the host's "Forward ssh-agent" switch.
 	agentForward bool
+	shareTabs    bool
 	// interactiveOnly is the host's "Interactive session only" switch: it keeps
 	// the connection to the pty and shell a gateway permits.
 	interactiveOnly bool
@@ -133,6 +142,10 @@ type hostEditor struct {
 	agentAccessChanged bool
 	// noHistory is the host's "Don't record commands" switch.
 	noHistory bool
+	// noShellIntegration keeps the integration script out of this host's shell.
+	noShellIntegration bool
+	// sixelMode overrides the global Sixel compatibility mode for this host.
+	sixelMode hostSixelMode
 	// autoRecord is the host's "Auto-start recording" switch.
 	autoRecord         bool
 	loginFailurePolicy loginFailurePolicy
@@ -148,13 +161,18 @@ type hostEditor struct {
 	// never shown again; otpSaved only says there is one.
 	otp                 text.Editor
 	otpSaved, otpRemove bool
-	appendTOTP          bool
+	otpOpen, appendTOTP bool
 	// advancedOpen is the SSH form's Advanced section being open: the algorithm
-	// choice, the one-time code secret and the two switches. It opens by itself
+	// choice and the session switches. It opens by itself
 	// for a host that sets any of them and for a value that fails validation.
 	advancedOpen            bool
 	startFoldersOpen        bool
 	localStart, remoteStart text.Editor
+	// sharedFolder is an RDP host's local directory shared as a drive.
+	sharedFolder text.Editor
+	// alternateShell is an RDP host's startup program instead of the default
+	// desktop shell; bastion hosts carry one-time SSO credentials in it.
+	alternateShell text.Editor
 
 	wslDistro                         string
 	wslUseUser, wslNoGUI              bool
@@ -172,15 +190,19 @@ type hostEditor struct {
 	// backspace is the byte the Backspace key of a host that asks for it sends.
 	backspace backspaceKey
 	enterCRLF bool
-	// viaSSH, clipboard and chromeless are the switches of a VNC or RDP host;
-	// console, noAudio, microphone, allMonitors and the security switches
-	// are RDP's own: the server's console (administrative) session, muting
-	// remote sound, forwarding the local microphone, covering every monitor
-	// when fullscreen, Standard RDP Security, TLS without NLA, raw NTLM tokens
-	// for a server that mishandles SPNEGO, and the legacy TLS suites an old
-	// server needs.
-	reconnectOnResize                                                                                                               bool
-	viaSSH, clipboard, console, noAudio, microphone, allMonitors, standardSecurity, tlsOnly, legacyTLS, rawNTLM, noH264, chromeless bool
+	// viaSSH, clipboard, readOnly and chromeless are the switches of a VNC or
+	// RDP host; readOnly is VNC's alone;
+	// console, noAudio, microphone, allMonitors, autoFullscreen and the security
+	// switches are RDP's own: the server's console (administrative) session,
+	// muting remote sound, forwarding the local microphone, covering every
+	// monitor when fullscreen, starting fullscreen when the desktop opens,
+	// Standard RDP Security, TLS without NLA, raw NTLM tokens for a server that
+	// mishandles SPNEGO, and the legacy TLS suites an old server needs.
+	reconnectOnResize                                                                                                                         bool
+	autoFullscreen                                                                                                                            bool
+	viaSSH, clipboard, readOnly, console, noAudio, microphone, allMonitors, standardSecurity, tlsOnly, legacyTLS, rawNTLM, noH264, chromeless bool
+	// spiceTLS is a SPICE host's switch to connect to the server's TLS port.
+	spiceTLS bool
 	// standardFallback accepts Standard RDP Security from a server that offers
 	// no TLS; the connection page's action turns it on
 	// (State.retryWithStandardSecurity). Standard security alone and TLS only
@@ -343,7 +365,7 @@ func (editor *hostEditor) portNumber() (uint16, bool) {
 // machine under another account, or reached through a bastion under another name,
 // is a different host, and so is the same server filed in a second group.
 func (editor *hostEditor) validate(hosts []Host, ignoreID uint32, messages i18n.Messages) string {
-	if editor.protocol != protocolWSL && editor.value(fieldAddress) == "" {
+	if editor.protocol != protocolWSL && (editor.value(fieldAddress) == "" || editor.protocol == protocolWeb && strings.TrimSpace(editor.value(fieldAddress)) == "") {
 		if editor.protocol == protocolSerial {
 			return messages.ErrDeviceRequired
 		}
@@ -372,6 +394,10 @@ func (editor *hostEditor) validate(hosts []Host, ignoreID uint32, messages i18n.
 		if !validEndpoint(protocolADB, editor.value(fieldAddress)) {
 			return messages.Tools.ADBInvalid
 		}
+	} else if editor.protocol == protocolWeb {
+		if !validEndpoint(protocolWeb, strings.TrimSpace(editor.value(fieldAddress))) {
+			return messages.ErrWebURLInvalid
+		}
 	} else if editor.protocol == protocolSerial {
 		if !validEndpoint(protocolSerial, editor.value(fieldAddress)) {
 			return messages.Tools.ErrSerialDevice
@@ -389,10 +415,13 @@ func (editor *hostEditor) validate(hosts []Host, ignoreID uint32, messages i18n.
 		if _, ok := editor.resolutionSize(); !ok {
 			return messages.Desktop.ErrResolution
 		}
+		if !rdp.ValidAlternateShell(strings.TrimSpace(editor.alternateShell.String())) {
+			return messages.Desktop.ErrAlternateShell
+		}
 	}
 	if editor.protocol.supportsPasswordTOTP() && editor.value(fieldOTP) != "" {
 		if _, err := otp.Parse(editor.value(fieldOTP)); err != nil {
-			editor.advancedOpen = true
+			editor.otpOpen = true
 			return messages.Tools.ErrOTPInvalid
 		}
 	}
@@ -500,6 +529,8 @@ func (editor *hostEditor) supportsPasswordTOTP() bool {
 }
 
 func (editor *hostEditor) load(host Host) {
+	editor.expect = expectDraft{}
+	editor.sshDefaults, editor.sshOverrides = nil, sshOverrides{}
 	editor.newSSHPort = 0
 	editor.defaultSSHUsername = ""
 	editor.cancelADBScan()
@@ -535,7 +566,7 @@ func (editor *hostEditor) load(host Host) {
 	editor.loginFailurePolicy = host.LoginCommandPolicy
 	editor.loadIdleKeepAlive(host)
 	editor.remoteLogPaths = host.RemoteLogPaths
-	editor.otp, editor.otpSaved, editor.otpRemove = text.Editor{}, false, false
+	editor.otp, editor.otpSaved, editor.otpRemove, editor.otpOpen = text.Editor{}, false, false, false
 	editor.appendTOTP = host.supportsPasswordTOTP() && host.AppendTOTP
 	editor.loginPassword, editor.loginPasswordSaved = text.Editor{}, false
 	editor.algoMode = host.algoMode()
@@ -546,9 +577,12 @@ func (editor *hostEditor) load(host Host) {
 	editor.autoMirror = host.Protocol == protocolADB && host.AutoMirror
 	editor.forwardX11 = host.ForwardX11
 	editor.agentForward = host.AgentForward
+	editor.shareTabs = host.ShareTabs
 	editor.interactiveOnly = host.InteractiveOnly
 	editor.deviceConsole = host.DeviceConsole
 	editor.noHistory = host.NoHistory
+	editor.noShellIntegration = host.NoShellIntegration
+	editor.sixelMode = host.SixelMode
 	editor.autoRecord = host.AutoRecord
 	editor.proxy, editor.proxyProfile, editor.proxyBypass = cloneOutboundProxy(host.Proxy), host.ProxyProfile, host.ProxyBypass
 	editor.proxyPassword = ""
@@ -556,8 +590,16 @@ func (editor *hostEditor) load(host Host) {
 	editor.startFoldersOpen = false
 	editor.localStart, editor.remoteStart = text.Editor{}, text.Editor{}
 	editor.localStart.Insert(host.SFTPLocalStart)
+	editor.sharedFolder = text.Editor{}
+	if host.Protocol == protocolRDP {
+		editor.sharedFolder.Insert(host.SharedFolder)
+	}
+	editor.alternateShell = text.Editor{}
+	if host.Protocol == protocolRDP {
+		editor.alternateShell.Insert(host.AlternateShell)
+	}
 	editor.remoteStart.Insert(host.SFTPRemoteStart)
-	editor.advancedOpen = host.isSSH() && (host.Algo != nil || host.ForwardX11 || host.AgentForward || host.interactiveOnly() || host.NoHistory || host.AutoRecord || host.IdentitiesOnly || host.LoginCommand != "" || host.LoginPrompt != "" || host.SetEnv != "" || host.LoginCommandPolicy != loginFailureStop)
+	editor.advancedOpen = host.isSSH() && (host.Algo != nil || host.ForwardX11 || host.AgentForward || host.ShareTabs || host.interactiveOnly() || host.NoHistory || host.NoShellIntegration || host.SixelMode != hostSixelDefault || host.AutoRecord || host.IdentitiesOnly || host.LoginCommand != "" || host.LoginPrompt != "" || host.SetEnv != "" || host.LoginCommandPolicy != loginFailureStop)
 	if idleKeepAliveProtocol(host.Protocol) && (host.IdleKeepAlive > 0 || host.IdleInput != idleInputProtocolDefault) {
 		editor.advancedOpen = true
 	}
@@ -581,12 +623,15 @@ func (editor *hostEditor) load(host Host) {
 	editor.enterCRLF = host.EnterCRLF
 	editor.terminal = host.Terminal
 	editor.viaSSH, editor.clipboard, editor.chromeless = host.ViaSSH, host.Clipboard, host.Chromeless
+	editor.readOnly = host.Protocol == protocolVNC && host.ReadOnly
 	editor.reconnectOnResize = host.Protocol == protocolRDP && host.ReconnectOnResize
 	editor.console = host.Protocol == protocolRDP && host.Console
 	editor.noAudio = host.Protocol == protocolRDP && host.NoAudio
 	editor.microphone = host.Protocol == protocolRDP && host.Microphone
 	editor.allMonitors = host.Protocol == protocolRDP && host.AllMonitors
+	editor.autoFullscreen = host.Protocol == protocolRDP && host.AutoFullscreen
 	editor.tlsOnly = host.Protocol == protocolRDP && host.TLSOnly
+	editor.spiceTLS = host.Protocol == protocolSPICE && host.SpiceTLS
 	editor.standardSecurity = host.Protocol == protocolRDP && host.StandardSecurity && !editor.tlsOnly
 	editor.standardFallback = host.Protocol == protocolRDP && host.StandardFallback
 	editor.legacyTLS = host.Protocol == protocolRDP && host.LegacyTLS
@@ -598,7 +643,8 @@ func (editor *hostEditor) load(host Host) {
 	case protocolVNC:
 		editor.colorDepth, editor.desktopEncoding = host.ColorDepth, host.PreferredEncoding
 	case protocolRDP:
-		editor.colorDepth, editor.effects, editor.desktopScale = host.ColorDepth, host.desktopEffects(), host.DesktopScale
+		editor.colorDepth, editor.desktopEncoding = host.ColorDepth, host.PreferredEncoding
+		editor.effects, editor.desktopScale = host.desktopEffects(), host.DesktopScale
 		if size, fixed := host.fixedDesktopSize(); fixed {
 			editor.resolution = desktopSizeChoice(size)
 			if editor.resolution == customDesktopSize {
@@ -609,6 +655,9 @@ func (editor *hostEditor) load(host Host) {
 	if host.Protocol == protocolSerial {
 		editor.port.Insert(host.Line.String())
 		editor.ports = serialPorts()
+		return
+	}
+	if host.isWeb() {
 		return
 	}
 	editor.port.Insert(strconv.Itoa(int(host.Port)))
@@ -662,6 +711,8 @@ func (editor *hostEditor) host(id uint32) Host {
 		host.LoginCommand, host.NoHistory, host.AutoRecord = strings.TrimSpace(editor.wslCommand.String()), editor.noHistory, editor.autoRecord
 	} else if editor.protocol == protocolSerial {
 		host.Line, _ = serial.ParseLine(editor.value(fieldPort), editor.flow)
+	} else if editor.protocol == protocolWeb {
+		host.Address = strings.TrimSpace(editor.value(fieldAddress))
 	} else {
 		host.Port, _ = editor.portNumber()
 	}
@@ -672,8 +723,11 @@ func (editor *hostEditor) host(id uint32) Host {
 		host.Backspace = editor.backspace
 	}
 	host.EnterCRLF = editor.protocol.hasEnterKeyChoice() && editor.enterCRLF
-	if editor.protocol == protocolVNC || editor.protocol == protocolRDP {
+	if editor.protocol == protocolVNC || editor.protocol == protocolRDP || editor.protocol == protocolSPICE {
 		host.ViaSSH, host.Clipboard, host.Chromeless = editor.viaSSH, editor.clipboard, editor.chromeless
+	}
+	if editor.protocol == protocolSPICE {
+		host.SpiceTLS = editor.spiceTLS
 	}
 	if editor.protocol == protocolRDP {
 		host.ReconnectOnResize = editor.reconnectOnResize
@@ -681,6 +735,9 @@ func (editor *hostEditor) host(id uint32) Host {
 		host.NoAudio = editor.noAudio
 		host.Microphone = editor.microphone
 		host.AllMonitors = editor.allMonitors
+		host.AutoFullscreen = editor.autoFullscreen
+		host.SharedFolder = strings.TrimSpace(editor.sharedFolder.String())
+		host.AlternateShell = strings.TrimSpace(editor.alternateShell.String())
 		host.StandardSecurity = editor.standardSecurity
 		// TLS only is a request not to fall back; standard security already
 		// asks for that layer.
@@ -689,7 +746,7 @@ func (editor *hostEditor) host(id uint32) Host {
 		host.LegacyTLS = editor.legacyTLS
 		host.RawNTLM = editor.rawNTLM
 		host.NoH264 = editor.noH264
-		host.ColorDepth = rdpColorDepth(editor.colorDepth)
+		host.ColorDepth, host.PreferredEncoding = rdpColorDepth(editor.colorDepth, editor.desktopEncoding)
 		if size, ok := editor.resolutionSize(); ok {
 			host.DesktopWidth, host.DesktopHeight = savedDesktopSize(size.width, size.height)
 		}
@@ -702,9 +759,14 @@ func (editor *hostEditor) host(id uint32) Host {
 		}
 	}
 	if editor.protocol == protocolVNC {
-		host.ColorDepth, host.PreferredEncoding = vncColorDepth(editor.colorDepth), editor.desktopEncoding
+		host.ReadOnly = editor.readOnly
+		host.ColorDepth = vncColorDepth(editor.colorDepth)
+		if editor.desktopEncoding.ValidVNC() {
+			host.PreferredEncoding = editor.desktopEncoding
+		}
 	}
 	if editor.protocol == protocolSSH {
+		host.SixelMode = editor.sixelMode
 		host.SSHOptions = editor.sshOptions.Clone()
 		host.Auth, host.Identity = editor.auth, editor.identity
 		host.IdentitiesOnly = editor.identitiesOnly
@@ -714,9 +776,11 @@ func (editor *hostEditor) host(id uint32) Host {
 		}
 		host.ForwardX11 = editor.forwardX11
 		host.AgentForward = editor.agentForward
+		host.ShareTabs = editor.shareTabs && !editor.bootTerminal()
 		host.InteractiveOnly = editor.interactiveOnly
 		host.DeviceConsole = editor.deviceConsole
 		host.NoHistory = editor.noHistory
+		host.NoShellIntegration = editor.noShellIntegration
 		host.AutoRecord = editor.autoRecord
 		host.LoginCommand = editor.value(fieldLoginCommand)
 		host.LoginCommandPolicy = editor.loginFailurePolicy
@@ -740,7 +804,7 @@ func (editor *hostEditor) host(id uint32) Host {
 	if editor.protocol == protocolADB {
 		host.AutoMirror = editor.autoMirror
 	}
-	if editor.protocol != protocolSerial && editor.protocol != protocolADB && !host.isWSL() {
+	if editor.protocol != protocolSerial && editor.protocol != protocolADB && editor.protocol != protocolWeb && !host.isWSL() {
 		host.Proxy = cloneOutboundProxy(editor.proxy)
 		host.ProxyProfile, host.ProxyBypass = editor.proxyProfile, editor.proxyBypass
 	}
@@ -755,7 +819,7 @@ func (editor *hostEditor) host(id uint32) Host {
 	// identity shares its password, a key identity shares its key and login
 	// name. A private-key host pinned to a raw key keeps no identity.
 	switch {
-	case editor.protocol == protocolVNC, editor.protocol == protocolRDP:
+	case editor.protocol == protocolTelnet, editor.protocol == protocolVNC, editor.protocol == protocolRDP, editor.protocol == protocolSPICE:
 		host.Credential = editor.credential
 	case editor.protocol == protocolSSH && (editor.auth.usesPassword() || editor.auth == authPrivateKey):
 		host.Credential = editor.credential
@@ -771,8 +835,10 @@ func (editor *hostEditor) host(id uint32) Host {
 
 // reset clears every field back to defaults for a fresh dialog session.
 func (editor *hostEditor) reset() {
+	editor.expect = expectDraft{}
 	editor.cancelADBScan()
 	editor.loadWSL(Host{})
+	editor.sshDefaults, editor.sshOverrides = nil, sshOverrides{}
 	editor.defaultSSHUsername = ""
 	editor.form = hostFormScroll{}
 	editor.notes = text.Editor{}
@@ -799,7 +865,7 @@ func (editor *hostEditor) reset() {
 	editor.loginFailurePolicy = loginFailureStop
 	editor.resetIdleKeepAlive()
 	editor.remoteLogPaths = nil
-	editor.otp, editor.otpSaved, editor.otpRemove = text.Editor{}, false, false
+	editor.otp, editor.otpSaved, editor.otpRemove, editor.otpOpen = text.Editor{}, false, false, false
 	editor.appendTOTP = false
 	editor.loginPassword, editor.loginPasswordSaved = text.Editor{}, false
 	editor.algoMode, editor.auth, editor.identity, editor.credential = algoDefault, authAutomatic, "", ""
@@ -807,13 +873,17 @@ func (editor *hostEditor) reset() {
 	editor.identitiesOnly = false
 	editor.authOpen, editor.identityOpen, editor.credentialOpen = false, false, false
 	editor.autoMirror = false
+	editor.shareTabs = false
 	editor.forwardX11, editor.agentForward, editor.noHistory, editor.autoRecord, editor.transfer = false, false, false, false, transferAuto
+	editor.sixelMode = hostSixelDefault
 	editor.interactiveOnly, editor.deviceConsole = false, false
 	editor.agentAccess = false
 	editor.agentAccessChanged = false
 	editor.proxy, editor.proxyPassword = nil, ""
 	editor.advancedOpen = false
 	editor.startFoldersOpen = false
+	editor.sharedFolder = text.Editor{}
+	editor.alternateShell = text.Editor{}
 	editor.localStart, editor.remoteStart = text.Editor{}, text.Editor{}
 	editor.port.Insert(editor.defaultPortText(protocolSSH))
 	editor.etPort = text.Editor{}
@@ -821,13 +891,15 @@ func (editor *hostEditor) reset() {
 	editor.protocol, editor.terminal, editor.flow = protocolSSH, terminalSSH, serial.FlowNone
 	editor.backspace = backspaceDEL
 	editor.enterCRLF = false
-	editor.viaSSH, editor.console, editor.noAudio, editor.microphone, editor.allMonitors, editor.chromeless = false, false, false, false, false, false
+	editor.viaSSH, editor.readOnly, editor.console, editor.noAudio, editor.microphone, editor.allMonitors, editor.chromeless = false, false, false, false, false, false, false
 	// A remote desktop shares its clipboard until the user unchecks the box, as
 	// the Windows remote desktop client's local clipboard redirect does. The
 	// choice is only read for a VNC or RDP host, so a terminal form keeps it too.
 	editor.clipboard = true
 	editor.reconnectOnResize = false
+	editor.autoFullscreen = false
 	editor.standardSecurity, editor.tlsOnly, editor.legacyTLS, editor.rawNTLM, editor.noH264 = false, false, false, false, false
+	editor.spiceTLS = false
 	editor.standardFallback = false
 	editor.colorDepth, editor.desktopEncoding, editor.effects = 0, desktop.EncodingAuto, desktop.DefaultEffects()
 }
@@ -838,7 +910,7 @@ func (editor *hostEditor) defaultPortText(protocol hostProtocol) string {
 	if protocol == protocolSerial {
 		return serial.Default.String()
 	}
-	if protocol == protocolADB {
+	if protocol == protocolADB || protocol == protocolWeb {
 		return ""
 	}
 	return strconv.Itoa(int(editor.protocolPort(protocol)))
@@ -905,6 +977,9 @@ func (editor *hostEditor) applyConnection(previous hostConnectionType) {
 		// An Eternal Terminal session carries no X11 or agent forwarding.
 		editor.forwardX11, editor.agentForward = false, false
 	}
+	if protocol == protocolSSH && terminal == terminalSSH && previous.protocol() == protocolSSH && previous.terminal() != terminalSSH {
+		editor.restoreSSHForwardingDefaults()
+	}
 }
 
 func (editor *hostEditor) switchPort(previous hostProtocol) {
@@ -949,7 +1024,8 @@ func (editor *hostEditor) applyProtocol(previous hostProtocol) {
 	editor.password, editor.passphrase = text.Editor{}, text.Editor{}
 	editor.passwordBlink.Rest()
 	editor.passwordScroll = base.InputScroll{}
-	editor.otp, editor.otpSaved, editor.otpRemove, editor.appendTOTP = text.Editor{}, false, false, false
+	editor.otp, editor.otpSaved, editor.otpRemove, editor.otpOpen = text.Editor{}, false, false, false
+	editor.appendTOTP = false
 	editor.switchPort(previous)
 	if previous == protocolSerial {
 		// The device the form offered means nothing to another protocol.
@@ -970,10 +1046,16 @@ func (editor *hostEditor) applyProtocol(previous hostProtocol) {
 	if protocol != protocolSSH {
 		editor.terminal = terminalSSH
 	}
+	if (protocol == protocolSSH) != (previous == protocolSSH) {
+		editor.applySSHDefaults(protocol == protocolSSH)
+	}
 	if !editor.iconChosen {
-		if protocol == protocolSerial {
+		switch {
+		case protocol == protocolSerial:
 			editor.icon = hostIconSerial
-		} else if editor.icon == hostIconSerial {
+		case protocol == protocolWeb:
+			editor.icon = hostIconGlobe
+		case editor.icon == hostIconSerial || editor.icon == hostIconGlobe:
 			editor.icon = hostIconAuto
 		}
 	}

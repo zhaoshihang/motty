@@ -6,6 +6,39 @@ import (
 	"github.com/vivaui/viva/gfx"
 )
 
+var hostSideFoldWindow = gfx.Size{Width: 1400, Height: 900}
+
+// hostSideFoldState opens the hosts page with the group tree beside the list
+// and every group of the list folded, as a catalog the user collapsed earlier
+// is saved: two groups side by side and one that holds two subgroups.
+func hostSideFoldState(t *testing.T) *State {
+	t.Helper()
+	_, options := newWorld(t)
+	hosts := []savedHost{
+		{Label: "Production", Group: "Servers", Address: "prod.example.com", User: "deploy", Port: 22},
+		{Label: "Router", Group: "Network", Address: "192.168.1.1", User: "admin", Port: 22},
+		{Label: "Dev box", Group: "Team/Dev", Address: "dev.example.com", User: "dev", Port: 22},
+		{Label: "Prod box", Group: "Team/Prod", Address: "team.example.com", User: "ops", Port: 22},
+		{Label: "Switch", Group: "Network", Address: "192.168.1.2", Port: 23, savedTransport: savedTransport{Protocol: "telnet"}},
+	}
+	groups := []savedHostGroup{
+		{Name: "Servers", Collapsed: true},
+		{Name: "Network", Collapsed: true},
+		{Name: "Team", Collapsed: true},
+		{Name: "Team/Dev", Collapsed: true},
+		{Name: "Team/Prod", Collapsed: true},
+	}
+	if err := saveState(options.StatePath, savedState{Hosts: hosts, HostGroups: groups, HostTreeOpen: true}); err != nil {
+		t.Fatal(err)
+	}
+	state := newTestState(t, options)
+	paintAt(state, hostSideFoldWindow)
+	if !state.hostSide.visible {
+		t.Fatal("the group tree is not beside the list")
+	}
+	return state
+}
+
 // hostSideRowOf names the row of a group in the tree, or -1.
 func hostSideRowOf(state *State, name string) int {
 	for i, row := range state.hostSideRows {
@@ -16,92 +49,156 @@ func hostSideRowOf(state *State, name string) int {
 	return -1
 }
 
-// Closing a folder in the tree folds the tree alone: the list beside it keeps
-// the hosts the tree no longer shows, which is what the folder's chevron means
-// there.
-func TestHostSideFoldLeavesTheListOpen(t *testing.T) {
-	state := nestedHostGroupState(t)
-	state.hostSide.open = true
-	size := gfx.Size{Width: 1400, Height: 900}
-	paintAt(state, size)
-	team := state.hostGroupIndex("Team")
-	before := append([]hostTreeRow(nil), state.hostTreeRows...)
-	expanded := state.hostGroups[team].Expanded
-	row := hostSideRowOf(state, "Team")
-	if row < 0 {
-		t.Fatalf("Team is not a row of the tree: %+v", state.hostSideRows)
-	}
-	clickRow(state, size, state.hostSide.tree.DisclosureID(row))
-	if hostSideRowOf(state, "Team/Dev") >= 0 || hostSideRowOf(state, "Team/Prod") >= 0 {
-		t.Fatalf("the tree still shows Team's subgroups: %+v", state.hostSideRows)
-	}
-	if len(state.hostTreeRows) != len(before) {
-		t.Fatalf("folding the tree changed the list: %+v, was %+v", state.hostTreeRows, before)
-	}
-	for i := range before {
-		if state.hostTreeRows[i] != before[i] {
-			t.Fatalf("folding the tree changed list row %d: %+v, was %+v", i, state.hostTreeRows[i], before[i])
+// hostListShowsHost says whether the list beside the tree has a row for the
+// host with the label.
+func hostListShowsHost(state *State, label string) bool {
+	for _, row := range state.hostTreeRows {
+		if row.Kind == hostTreeHost && state.hosts[row.HostIndex].Label == label {
+			return true
 		}
 	}
-	if state.hostGroups[team].Expanded != expanded {
-		t.Fatal("folding the tree changed the list's expansion")
+	return false
+}
+
+// clickHostControl clicks a control of the hosts page as the user does: it must
+// be painted and enabled first.
+func clickHostControl(t *testing.T, state *State, id gfx.ID) gfx.Hit {
+	t.Helper()
+	canvas, _ := paintAt(state, hostSideFoldWindow)
+	hit, ok := hitByID(canvas, id)
+	if !ok {
+		t.Fatalf("control %v is not painted", id)
+	}
+	if hit.Disabled {
+		t.Fatalf("control %v is disabled", id)
+	}
+	state.Click(id)
+	paintAt(state, hostSideFoldWindow)
+	return hit
+}
+
+// The tree keeps its own folds, so the list beside it still needs the controls
+// that open and close all of its groups: with the tree open they are the only
+// way to unfold a list the user had collapsed (#3164).
+func TestHostListGroupControlsBesideTheTree(t *testing.T) {
+	state := hostSideFoldState(t)
+	for _, label := range []string{"Production", "Router", "Dev box"} {
+		if hostListShowsHost(state, label) {
+			t.Fatalf("the folded list shows %s", label)
+		}
+	}
+	hit := clickHostControl(t, state, hitHostGroupsExpandAll)
+	if tree := state.hostSide.area.Rect(); hit.Bounds.X < tree.X+tree.Width {
+		t.Fatalf("the list's expand-all sits over the tree at %+v, the tree is %+v", hit.Bounds, tree)
+	}
+	for _, group := range state.hostGroups {
+		if !group.Expanded {
+			t.Fatalf("expand-all left %q folded in the list", group.Name)
+		}
+	}
+	for _, label := range []string{"Production", "Router", "Dev box", "Prod box"} {
+		if !hostListShowsHost(state, label) {
+			t.Fatalf("expand-all did not bring %s into the list: %+v", label, state.hostTreeRows)
+		}
+	}
+	if len(state.hostSide.folded) != 0 {
+		t.Fatalf("the list's expand-all moved the tree's folds: %v", state.hostSide.folded)
+	}
+
+	clickHostControl(t, state, hitHostGroupsCollapseAll)
+	for _, group := range state.hostGroups {
+		if group.Expanded {
+			t.Fatalf("collapse-all left %q open in the list", group.Name)
+		}
+	}
+	if hostSideRowOf(state, "Team/Dev") < 0 {
+		t.Fatalf("the list's collapse-all folded the tree: %+v", state.hostSideRows)
 	}
 }
 
-// The list's own fold does not fold the tree's subgroups either: each view
-// keeps the rows it shows.
-func TestHostListFoldLeavesTheSideTreeOpen(t *testing.T) {
-	state := nestedHostGroupState(t)
-	state.hostSide.open = true
-	paintAt(state, gfx.Size{Width: 1400, Height: 900})
-	state.toggleHostGroup(state.hostGroupIndex("Team"))
-	if row := hostSideRowOf(state, "Team/Dev"); row < 0 {
-		t.Fatalf("folding the list hid Team/Dev in the tree: %+v", state.hostSideRows)
+// A protocol filter keeps folds of its own in the list, and the list's
+// controls move those beside the tree as they do with the tree away.
+func TestHostListGroupControlsBesideTheTreeUnderAProtocolFilter(t *testing.T) {
+	state := hostSideFoldState(t)
+	state.hostSearchType = connectionTelnet
+	state.syncVisible()
+	paintAt(state, hostSideFoldWindow)
+	if !hostListShowsHost(state, "Switch") {
+		t.Fatalf("the filtered list does not show Switch: %+v", state.hostTreeRows)
 	}
-	if row := hostSideRowOf(state, "Team/Prod"); row < 0 {
-		t.Fatalf("folding the list hid Team/Prod in the tree: %+v", state.hostSideRows)
+	clickHostControl(t, state, hitHostGroupsCollapseAll)
+	if hostListShowsHost(state, "Switch") {
+		t.Fatal("collapse-all left the filtered list open")
 	}
-}
-
-// A folder of hosts alone has nothing to open in the tree, so it offers no
-// chevron; a folder of folders does.
-func TestHostSideTreeOffersAChevronOnlyForSubgroups(t *testing.T) {
-	state := nestedHostGroupState(t)
-	state.hostSide.open = true
-	canvas, _ := paintAt(state, gfx.Size{Width: 1400, Height: 900})
-	team, leaf := hostSideRowOf(state, "Team"), hostSideRowOf(state, "Team/Dev")
-	if team < 0 || leaf < 0 {
-		t.Fatalf("the tree rows are %+v", state.hostSideRows)
+	// The catalog's fold is the user's saved layout: the filter's controls
+	// leave it as it was.
+	if state.hostGroups[state.hostGroupIndex("Network")].Expanded {
+		t.Fatal("the filter's collapse-all changed the catalog")
 	}
-	if !state.hostSideRows[team].Branch {
-		t.Fatal("Team holds subgroups but the tree gives it no chevron")
+	clickHostControl(t, state, hitHostGroupsExpandAll)
+	if !hostListShowsHost(state, "Switch") {
+		t.Fatal("expand-all did not open the filtered list")
 	}
-	if state.hostSideRows[leaf].Branch {
-		t.Fatal("Team/Dev holds no subgroups but the tree gives it a chevron")
-	}
-	if _, ok := hitByID(canvas, state.hostSide.tree.DisclosureID(team)); !ok {
-		t.Fatal("Team's chevron is not painted")
-	}
-	if _, ok := hitByID(canvas, state.hostSide.tree.DisclosureID(leaf)); ok {
-		t.Fatal("a leaf group's chevron is painted")
+	if state.hostGroups[state.hostGroupIndex("Network")].Expanded {
+		t.Fatal("the filter's expand-all changed the catalog")
 	}
 }
 
-// The tree's expand-all and collapse-all move the tree's folds, not the list's.
-func TestHostSideFoldsAllLeaveTheListOpen(t *testing.T) {
-	state := nestedHostGroupState(t)
-	state.hostSide.open = true
-	paintAt(state, gfx.Size{Width: 1400, Height: 900})
+// A text search shows its matches whatever is folded; the list's controls move
+// the catalog then, as they do with the tree away.
+func TestHostListGroupControlsBesideTheTreeUnderASearch(t *testing.T) {
+	state := hostSideFoldState(t)
+	typeSearch(state, "box")
+	paintAt(state, hostSideFoldWindow)
+	clickHostControl(t, state, hitHostGroupsExpandAll)
+	if !state.hostGroups[state.hostGroupIndex("Team")].Expanded {
+		t.Fatal("expand-all under a search left the catalog folded")
+	}
+}
+
+// The tree header's expand-all and collapse-all move the tree's folds, not the
+// list's, as since the tree folds apart from the list (#3094).
+func TestHostSideGroupControlsLeaveTheListAsItIs(t *testing.T) {
+	state := hostSideFoldState(t)
+	clickHostControl(t, state, hitHostGroupsExpandAll)
 	before := append([]hostTreeRow(nil), state.hostTreeRows...)
-	state.setHostGroupFolds(false)
-	if row := hostSideRowOf(state, "Team/Dev"); row >= 0 {
+
+	hit := clickHostControl(t, state, hitHostSideCollapseAll)
+	if tree := state.hostSide.area.Rect(); hit.Bounds.X < tree.X || hit.Bounds.X >= tree.X+tree.Width {
+		t.Fatalf("the tree's collapse-all is not over the tree: %+v, the tree is %+v", hit.Bounds, tree)
+	}
+	if hostSideRowOf(state, "Team/Dev") >= 0 {
 		t.Fatalf("collapse-all left Team/Dev in the tree: %+v", state.hostSideRows)
 	}
 	if len(state.hostTreeRows) != len(before) {
-		t.Fatalf("collapse-all changed the list: %+v, was %+v", state.hostTreeRows, before)
+		t.Fatalf("the tree's collapse-all changed the list: %+v, was %+v", state.hostTreeRows, before)
 	}
-	state.setHostGroupFolds(true)
-	if row := hostSideRowOf(state, "Team/Dev"); row < 0 {
-		t.Fatalf("expand-all did not bring Team/Dev back: %+v", state.hostSideRows)
+	for _, group := range state.hostGroups {
+		if !group.Expanded {
+			t.Fatalf("the tree's collapse-all folded %q in the list", group.Name)
+		}
+	}
+
+	clickHostControl(t, state, hitHostSideExpandAll)
+	if hostSideRowOf(state, "Team/Dev") < 0 {
+		t.Fatalf("expand-all did not bring Team/Dev back to the tree: %+v", state.hostSideRows)
+	}
+	if len(state.hostTreeRows) != len(before) {
+		t.Fatalf("the tree's expand-all changed the list: %+v, was %+v", state.hostTreeRows, before)
+	}
+}
+
+// With a group chosen in the tree the list shows that group alone, without the
+// headers the list's controls fold, so they leave the header as with the tree
+// away; the tree keeps its own pair.
+func TestHostListGroupControlsLeaveWithAChosenGroup(t *testing.T) {
+	state := hostSideFoldState(t)
+	state.setHostFilter(true, "Servers")
+	canvas, _ := paintAt(state, hostSideFoldWindow)
+	if _, ok := hitByID(canvas, hitHostGroupsExpandAll); ok {
+		t.Fatal("the list's expand-all is painted over a chosen group")
+	}
+	if _, ok := hitByID(canvas, hitHostSideExpandAll); !ok {
+		t.Fatal("the tree's expand-all is gone with a chosen group")
 	}
 }

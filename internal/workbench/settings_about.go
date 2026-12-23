@@ -129,14 +129,14 @@ func (page *settingsPage) pair(first, second func()) {
 // factTile is one fact of the build: its name above its value.
 func (page *settingsPage) factTile(icon uint8, label, value string) {
 	pal := page.state.pal
-	tile := ui.Column().FillWidth().Height(60).PadSides(10, 12, 10, 12).Justify(ui.Center).Gap(3).Background(pal.surfaceSoft).Radius(radius.item)
+	tile := ui.Column().FillWidth().MinHeight(60).PadSides(10, 12, 10, 12).Justify(ui.Center).Gap(3).Background(pal.surfaceSoft).Radius(radius.item)
 	page.matchAnchor(label, tile, 0)
 	tile.Children(func() {
 		ui.Row().Items(ui.Center).Gap(6).Children(func() {
 			ui.Icon(lucideIcons[icon]).Size(14, 14).Color(pal.muted).Shrink(0)
-			ui.Text(label).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(15)
+			ui.Text(label).FontSize(metrics.FontSizeS).Color(pal.muted)
 		})
-		ui.Text(value).Mono().FontSize(metrics.FontSizeM).Color(pal.text).LineHeight(19).Ellipsis()
+		ui.Text(value).Mono().FontSize(metrics.FontSizeM).Color(pal.text).Ellipsis()
 	})
 }
 
@@ -156,8 +156,9 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 			// A narrow page puts the copy button under the wordmark.
 			head := func() {
 				ui.Column().Grow(1).Children(func() {
-					page.add(settingsControl{kind: controlLogo, slot: ui.Slot().Size(lockupWidth, lockupHeight).Shrink(0)})
-					ui.Paragraph(m.About.Tagline, 2).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(16).MarginSides(6, 0, 0, 0)
+					width, height := state.lockupDimensions()
+					page.add(settingsControl{kind: controlLogo, slot: ui.Slot().Size(width, height).Shrink(0)})
+					ui.Paragraph(m.About.Tagline, 0).FontSize(metrics.FontSizeS).Color(pal.muted).MarginSides(6, 0, 0, 0)
 				})
 			}
 			if page.width < aboutTwoColumnMin-120 {
@@ -167,7 +168,7 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 				})
 				return
 			}
-			ui.Row().Height(96).PadX(18).Gap(16).Items(ui.Center).Children(func() {
+			ui.Row().MinHeight(96).PadSides(14, 18, 14, 18).Gap(16).Items(ui.Center).Children(func() {
 				head()
 				page.button(hitAboutCopyInfo, copyAction, aiButtonOutline, false).Shrink(0)
 			})

@@ -8,11 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/gfx"
 	"motty/internal/linkwatch"
 	"motty/internal/localshell"
 	"motty/internal/vault"
+
+	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/gfx"
 )
 
 // A shared vault's stamper keeps its window alive. Forget it when the test
@@ -58,11 +59,18 @@ func newTestState(t testing.TB, options Options) *State {
 		// the machine it runs on.
 		options.SetInterfaceFont = func(string, int, int) bool { return true }
 	}
+	if options.SetTextLanguage == nil {
+		// The text engine is process-wide too.
+		options.SetTextLanguage = func(string) bool { return true }
+	}
 	if options.FontFamilies == nil {
 		options.FontFamilies = func() []string { return nil }
 	}
 	if options.FontWeights == nil {
 		options.FontWeights = func(string) []int { return nil }
+	}
+	if options.MonoFaceWeights == nil {
+		options.MonoFaceWeights = func(gfx.MonoFace) []int { return nil }
 	}
 	if options.SetTerminalFontWeights == nil {
 		// The terminal's weights reach the same process-wide engine.

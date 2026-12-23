@@ -177,7 +177,7 @@ func (state *State) hostKeyDeployLabel(i int) string {
 }
 
 func deployHostSupported(host Host) bool {
-	return host.isSSH() && !host.bootTerminal() && !host.tunnel && !host.interactiveOnly() &&
+	return host.isSSH() && !host.bootTerminal() && !host.tunnel && !host.probesDisabled() &&
 		host.CatalogID != "" && host.Address != "" && host.System != sshconn.SystemWindows
 }
 
@@ -310,7 +310,7 @@ func (state *State) hostKeyDeployRow(i int) {
 			folder = lucideIcons[iconFolderSolidOpen]
 		}
 		label := group.Label
-		if group.Name == "" {
+		if hostGroupIsBucket(group.Name) {
 			label = m.HostGroupDefault
 		}
 		ui.Row().Fill().Gap(6).Items(ui.Center).Children(func() {

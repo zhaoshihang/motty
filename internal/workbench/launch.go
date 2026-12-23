@@ -262,6 +262,7 @@ func (state *State) afterEvent(result *gfx.EventResult) {
 	}
 	state.syncShortcutCapture()
 	state.syncDesktopFullscreen()
+	state.syncWindowTitle()
 }
 
 // runLaunches starts the requests that came in, one at a time, while no dialog
@@ -289,6 +290,12 @@ func (state *State) launchReady() bool {
 }
 
 func (state *State) openLaunch(args []string) {
+	if reuseWindowOnly(args) {
+		if !slices.Contains(args, "--background") && state.options.Raise != nil {
+			state.options.Raise()
+		}
+		return
+	}
 	if request, ok := ParseLocalTerminalLaunch(args); ok {
 		if state.elevated || state.options.NewLocalTerminalWindow == nil {
 			return
@@ -404,6 +411,26 @@ func (state *State) openLaunch(args []string) {
 	state.modal = modalOpenLink
 }
 
+// reuseWindowOnly reports whether a launch asks only to bring the running
+// window forward, with --reuse-window and no shell or directory to open. A login
+// start (--background) never brings a window forward.
+func reuseWindowOnly(args []string) bool {
+	reuse := false
+	for _, arg := range args {
+		switch arg {
+		case "", "--background":
+		case "--reuse-window":
+			if reuse {
+				return false
+			}
+			reuse = true
+		default:
+			return false
+		}
+	}
+	return reuse
+}
+
 // launchDescription names what the link asks to open. It never includes the
 // password the link carries.
 func (state *State) launchDescription() string {
@@ -490,6 +517,11 @@ func (state *State) clickUpdateDialog(id gfx.ID) {
 		return
 	}
 	switch id {
+	case hitSettingsUpdateDirectRetry:
+		if !state.update.available {
+			state.retryUpdateDirect()
+		}
+		return
 	case hitUpdateDismiss, hitUpdateClose, hitUpdateLater:
 	case hitUpdateSkip:
 		state.update.skipped = state.update.release.Version
@@ -619,6 +651,11 @@ func (state *State) paintExplorerMenuSetting(page *settingsPage) {
 // paintUpdateRows declares the update controls as rows of a settings card. They
 // are the About page's, beside the version facts they act on.
 func (state *State) paintUpdateRows(page *settingsPage) {
+	if updatesManagedByServer() {
+		// The deployment that serves this page carries its version; the desktop
+		// application's release feed is not something it can install from.
+		return
+	}
 	m := state.messages.Tools
 	settingsChoiceRow(page, m.GeneralUpdateSource, m.GeneralUpdateSourceDescription, &state.update.source, settingsUpdateSourceChoices[:], state.settingsUpdateSourceLabel, state.changeUpdateSource, nil)
 	if state.update.source == update.SourceCustom {
@@ -756,7 +793,7 @@ func (state *State) clickLaunchSettings(id gfx.ID) bool {
 	case hitSettingsUpdateCheck:
 		state.checkForUpdates(true)
 	case hitSettingsUpdateDirectRetry:
-		state.checkForUpdatesDirect(true)
+		state.retryUpdateDirect()
 	case hitSettingsDiagnostics:
 		state.openExportDiagnostics()
 	case hitUpdateNoticeAction, hitUpdateToolbar:
@@ -831,8 +868,12 @@ func (state *State) checkForUpdates(asked bool) {
 	state.checkForUpdatesWithClient(asked, false)
 }
 
-func (state *State) checkForUpdatesDirect(asked bool) {
-	state.checkForUpdatesWithClient(asked, true)
+func (state *State) retryUpdateDirect() {
+	// A stale click after a source change must never bypass the new policy.
+	if state.update.proxyFailed && !state.update.checking {
+		state.update.proxyFailed = false
+		state.checkForUpdatesWithClient(true, true)
+	}
 }
 
 func (state *State) checkForUpdatesWithClient(asked bool, direct bool) {
@@ -888,7 +929,7 @@ func (state *State) checkForUpdatesWithClient(asked bool, direct bool) {
 				// failure the user asked about and can read, never after a
 				// silent startup check.
 				state.update.direct = false
-				state.update.proxyFailed = asked && netclient.IsProxyFailure(err)
+				state.update.proxyFailed = asked && !direct && netclient.IsProxyFailure(err)
 				if asked {
 					state.update.text = fmt.Sprintf(m.UpdateFailedFmt, err)
 					if state.update.proxyFailed {
@@ -946,6 +987,11 @@ func (state *State) changeUpdateSource() {
 	state.update.text, state.update.skipped, state.update.announced = "", "", ""
 	state.fileNotices.dismissAction(hitUpdateNoticeAction)
 	state.save()
+	state.refreshUpdateSource()
+}
+
+// refreshUpdateSource clears cached results and checks the selected feed.
+func (state *State) refreshUpdateSource() {
 	inDialog := state.modal == modalUpdate
 	state.update.checkSerial++
 	state.update.checking = false
@@ -982,10 +1028,14 @@ func protocolName(protocol hostProtocol) string {
 		return "VNC"
 	case protocolRDP:
 		return "RDP"
+	case protocolSPICE:
+		return "SPICE"
 	case protocolWSL:
 		return "WSL"
 	case protocolADB:
 		return "ADB"
+	case protocolWeb:
+		return "web"
 	}
 	return "SSH"
 }

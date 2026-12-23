@@ -3,6 +3,7 @@
 package workbench
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/headless"
 	"motty/internal/localshell"
 )
 
@@ -195,4 +197,61 @@ func TestLocalShortcutEditsInTwoWindowsKeepOtherEntriesAndDetectStaleEdits(t *te
 	if len(saved) != 2 || saved["first"] != edited || saved["second"] != entry {
 		t.Fatalf("saved shortcuts: %+v", saved)
 	}
+}
+
+func openPickerView(t *testing.T, state *State, scale float64) *headless.Session {
+	t.Helper()
+	var invalidator app.Invalidator
+	state.options.Invalidate = invalidator.Invalidate
+	state.options.Invalidator = &invalidator
+	config := state.WindowConfig(app.Config{Width: 1200, Height: 900, Tree: Tree(), Invalidator: &invalidator, OnWake: state.Wake, Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key, OnShortcut: state.Shortcut, OnScroll: state.Scroll, OnResize: state.Resize})
+	view, err := headless.Open(config, nil, headless.Options{Scale: scale})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(view.Close)
+	return view
+}
+
+func clickFormHit(t *testing.T, view *headless.Session, id gfx.ID) {
+	t.Helper()
+	hit, ok := hitByIDSnapshot(view.Snapshot().Hits, id)
+	if !ok {
+		t.Fatalf("%s was not painted", tree.Text(id))
+	}
+	if err := view.Click(hit.Bounds.X+hit.Bounds.Width/2, hit.Bounds.Y+hit.Bounds.Height/2); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Rest(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func clickFormLabel(t *testing.T, view *headless.Session, role gfx.Role, label string) {
+	t.Helper()
+	if err := view.ClickLabel(label); err != nil {
+		t.Fatalf("%s was not painted: %v", label, err)
+	}
+	if err := view.Rest(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func withShellChoices(t *testing.T, state *State, shells []localshell.Choice, distros []localshell.Choice) {
+	t.Helper()
+	previous := localShellsSupported
+	localShellsSupported = true
+	t.Cleanup(func() { localShellsSupported = previous })
+	state.options.Invalidate = func() {}
+	state.localShellMenu.discover = func() []localshell.Choice { return shells }
+	state.localShellMenu.discoverWSL = func(context.Context) []localshell.Choice { return distros }
+}
+
+func localShellOf(t *testing.T, session *Session) string {
+	t.Helper()
+	conn, ok := session.conn.(*localConn)
+	if !ok {
+		t.Fatalf("session connection is %T, want a local one", session.conn)
+	}
+	return conn.shell
 }

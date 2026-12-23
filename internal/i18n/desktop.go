@@ -6,6 +6,7 @@ package i18n
 type DesktopMessages struct {
 	ProtocolVNC               string
 	ProtocolRDP               string
+	ProtocolSPICE             string
 	FieldSSHUser              string
 	FieldVNCUser              string
 	VNCUserHint               string
@@ -21,10 +22,13 @@ type DesktopMessages struct {
 	ErrRDPUser                string
 	CertNewFmt                string
 	CertChangedFmt            string
+	SpiceCertNewFmt           string
+	SpiceCertChangedFmt       string
 	StripTLS                  string
 	ViaSSH                    string
 	ViaSSHRouted              string
 	ShareClipboard            string
+	ReadOnly                  string
 	HideBars                  string
 	CaptureKeyboard           string
 	ReconnectOnResize         string
@@ -32,9 +36,15 @@ type DesktopMessages struct {
 	RemoteAudio               string
 	Microphone                string
 	AllMonitors               string
+	FullscreenOnConnect       string
+	SharedFolder              string
+	SharedFolderPlaceholder   string
+	AlternateShell            string
+	AlternateShellPlaceholder string
 	StandardSecurity          string
 	StandardSecurityNote      string
 	StandardFallback          string
+	SpiceTLS                  string
 	TLSOnly                   string
 	TLSOnlyNote               string
 	LegacyTLS                 string
@@ -49,6 +59,7 @@ type DesktopMessages struct {
 	ColorDepthField           string
 	ColorDepthFmt             string
 	ColorDepthDefaultFmt      string
+	ColorDepthBitmapFmt       string
 	Resolution                string
 	ResolutionField           string
 	ResolutionAuto            string
@@ -56,6 +67,7 @@ type DesktopMessages struct {
 	ResolutionApply           string
 	ResolutionCustomField     string
 	ErrResolution             string
+	ErrAlternateShell         string
 	RemoteScaleField          string
 	RemoteScaleStandard       string
 	RemoteScaleDefaultFmt     string
@@ -65,6 +77,11 @@ type DesktopMessages struct {
 	EncodingZRLE              string
 	EncodingHextile           string
 	EncodingRaw               string
+	Display                   string
+	DisplayAll                string
+	DisplayFmt                string
+	DisplayPick               string
+	DisplayPickHint           string
 	EffectWallpaper           string
 	EffectFontSmoothing       string
 	EffectComposition         string
@@ -73,6 +90,7 @@ type DesktopMessages struct {
 	EffectThemes              string
 	EffectCursorShadow        string
 	VNCPlaintext              string
+	SPICEPlaintext            string
 	TipCapture                string
 	TipRelease                string
 	AIControlling             string
@@ -97,11 +115,16 @@ type DesktopMessages struct {
 	TypeLoginPassword         string
 	StripCaptured             string
 	StripReleased             string
+	StripReadOnly             string
 	StripSizeFmt              string
 	StripEncrypted            string
 	StripPlain                string
 	StripClipboard            string
 	StripClipboardShare       string
+	StripClipboardConnecting  string
+	StripClipboardPreparing   string
+	StripClipboardRejected    string
+	StripClipboardPaused      string
 	Disconnected              string
 	DisconnectedFmt           string
 	Reconnect                 string

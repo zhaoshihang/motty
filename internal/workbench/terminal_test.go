@@ -6,14 +6,16 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/gfx"
-	"github.com/vivaui/viva/keymap"
 	"motty/internal/sshconn"
 	"motty/internal/term"
 	"motty/internal/termsize"
 	layoutcore "motty/internal/workspace"
+
+	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/keymap"
 )
 
 // liveSession opens the selected host and takes its connection to the point
@@ -571,6 +573,92 @@ func TestDigitChordsDriveTheTabs(t *testing.T) {
 	}
 }
 
+func TestMainScreenClearAfterSubmitWithoutShellIntegration(t *testing.T) {
+	state, session, _ := selectionState()
+	terminal := session.term
+	terminal.shell = &fakeShell{}
+	terminal.write([]byte("$ clear\r\n\x1b[H\x1b[2J$ ls\r\nreport.txt\r\n$ "))
+	terminal.send([]byte("top"))
+	terminal.write([]byte("top"))
+	key(state, 0, gfx.KeyEvent{Key: gfx.KeyEnter})
+	terminal.write([]byte("\r\n\x1b[?1h\x1b=\x1b[?25l\x1b[H\x1b[2Jtop - 12:00"))
+
+	terminal.screen.Scroll(3)
+	if got := terminal.screen.Text(); got != "$ ls\nreport.txt\n$ top\ntop - 12:00" {
+		t.Fatalf("scrolled back to %q", got)
+	}
+}
+
+func TestMainScreenClearOnCtrlLWithoutShellIntegration(t *testing.T) {
+	state, session, _ := selectionState()
+	terminal := session.term
+	terminal.shell = &fakeShell{}
+	terminal.write([]byte("\x1b[H\x1b[2J$ pwd\r\n/home/ops\r\n$ "))
+	key(state, 0, gfx.KeyEvent{Text: "l", Modifiers: gfx.ModifierControl})
+	terminal.write([]byte("\x1b[H\x1b[2J$ "))
+
+	terminal.screen.Scroll(3)
+	if got := terminal.screen.Text(); got != "$ pwd\n/home/ops\n$\n$" {
+		t.Fatalf("scrolled back to %q", got)
+	}
+}
+
+func TestMainScreenClearIgnoresUnsubmittedInput(t *testing.T) {
+	terminal := newTerminal(20, 5)
+	shell := &fakeShell{}
+	terminal.shell = shell
+	const clear = "\x1b[H\x1b[2J"
+	terminal.write([]byte(clear + "menu"))
+	terminal.send([]byte("\r"))
+	terminal.write([]byte(clear + "frame one\r\nmore"))
+	if !terminal.send([]byte("\x1b[200~one\ntwo\x1b[201~")) {
+		t.Fatal("shell refused bracketed paste")
+	}
+	terminal.write([]byte(clear + "frame two\r\nmore"))
+	shell.refuse = true
+	if terminal.send([]byte("\r")) {
+		t.Fatal("shell accepted Enter")
+	}
+	terminal.write([]byte(clear))
+	if got := terminal.screen.Scrollback(); got != 0 {
+		t.Fatalf("unsubmitted input saved %d rows of refresh output", got)
+	}
+}
+
+func TestMainScreenClearAfterHistoryRecall(t *testing.T) {
+	terminal := newTerminal(20, 5)
+	terminal.shell = &fakeShell{}
+	terminal.write([]byte("\x1b[H\x1b[2Jprevious\r\n$ "))
+	terminal.send([]byte("\x1b[A"))
+	terminal.write([]byte("top"))
+	terminal.send([]byte("\r"))
+	terminal.write([]byte("\r\n\x1b[H\x1b[2Jtop display"))
+	terminal.screen.Scroll(2)
+	if got := terminal.screen.Text(); got != "previous\n$ top\ntop display" {
+		t.Fatalf("scrolled back to %q", got)
+	}
+}
+
+func TestMainScreenClearOnMoshResizeDoesNotDuplicateRows(t *testing.T) {
+	terminal := newTerminal(20, 5)
+	terminal.shell = &moshShell{}
+	server := term.New(20, 5, 0)
+	server.Write([]byte("$ echo 1"))
+	terminal.write(term.ScreenDiff(nil, server))
+	terminal.noteShellInput([]byte("echo 1\r"))
+	next := server.Clone()
+	next.Write([]byte("\r\n1\r\n$ "))
+	terminal.write(term.ScreenDiff(server, next))
+
+	resized := next.Clone()
+	resized.Resize(21, 5)
+	terminal.screen.Resize(21, 5)
+	terminal.write(term.ScreenDiff(next, resized))
+	if got := terminal.screen.Scrollback(); got != 0 {
+		t.Fatalf("Mosh resize duplicated %d rows in history", got)
+	}
+}
+
 func TestTheWheelScrollsBackAndTypingReturnsToTheBottom(t *testing.T) {
 	state, _, _, shell := liveSession(t)
 	var output strings.Builder
@@ -948,6 +1036,126 @@ func TestTheWheelPageScrollsOneScreenOfTheTerminal(t *testing.T) {
 	if got := t0.screen.ViewOffset(); got != 0 {
 		t.Fatalf("a page notch down left offset %d, want the bottom", got)
 	}
+}
+
+// The wheel resizes the terminal's font only while the primary modifier has
+// been held since before the wheel started turning. Pressing it while a fast
+// wheel is still turning must not turn the rest of that scroll into a zoom,
+// which ran the size to the end of its range and saved it (issue #3419): those
+// notches keep scrolling, and the next gesture decides again from its own
+// first notch. The pause that ends a gesture is the one after which a zooming
+// gesture saves.
+func TestAModifierHeldAfterTheWheelStartedDoesNotZoom(t *testing.T) {
+	options := freshOptions(t)
+	options.Keystore = &memKeys{}
+	clock := 10 * time.Second
+	options.Now = func() time.Duration { return clock }
+	state := newTestState(t, options)
+	state.sessions = append(state.sessions, Session{ID: 1, term: newTerminal(80, 24)})
+	state.activeSessionID = 1
+	var canvas gfx.Canvas
+	state.Paint(&canvas, gfx.Size{Width: 1400, Height: 900})
+	session := &state.sessions[0]
+	session.term.screen.Write([]byte(strings.Repeat("line\r\n", 300)))
+	session.term.screen.ScrollToBottom()
+	start := state.terminalFontSize
+
+	// The wheel turns without the modifier, then the modifier goes down mid-gesture.
+	state.terminalScroll(session, gfx.ScrollEvent{DeltaY: -120})
+	scrolled := session.term.screen.ViewOffset()
+	for range 2 {
+		clock += 50 * time.Millisecond
+		state.terminalScroll(session, gfx.ScrollEvent{Modifiers: keymap.Primary, DeltaY: -120})
+	}
+	if state.terminalFontSize != start {
+		t.Fatalf("a modifier held after the wheel started zoomed to %v, want %v", state.terminalFontSize, start)
+	}
+	if got := session.term.screen.ViewOffset(); got <= scrolled {
+		t.Fatalf("the notches after the modifier went down did not keep scrolling: offset %d then %d", scrolled, got)
+	}
+	if state.terminalZoomSaveTimer != nil {
+		t.Fatal("a scroll that stayed a scroll scheduled a font-size save")
+	}
+
+	// Once the wheel has been still, a gesture that starts with the modifier held zooms as before.
+	clock += terminalZoomSaveDelay + time.Millisecond
+	state.terminalScroll(session, gfx.ScrollEvent{Modifiers: keymap.Primary, DeltaY: -120})
+	if state.terminalFontSize != start+1 {
+		t.Fatalf("a gesture that began with the modifier zoomed to %v, want %v", state.terminalFontSize, start+1)
+	}
+	// Within one gesture, letting the modifier go makes it a scroll for good:
+	// holding it again before the wheel stops does not resume the zoom.
+	clock += 50 * time.Millisecond
+	state.terminalScroll(session, gfx.ScrollEvent{DeltaY: -120})
+	clock += 50 * time.Millisecond
+	state.terminalScroll(session, gfx.ScrollEvent{Modifiers: keymap.Primary, DeltaY: -120})
+	if state.terminalFontSize != start+1 {
+		t.Fatalf("a modifier held again mid-gesture zoomed to %v, want %v", state.terminalFontSize, start+1)
+	}
+	state.stopTerminalZoomSave()
+}
+
+// A wheel gesture keeps its meaning when its momentum continues into another
+// tab or pane: switching tabs while the wheel is still turning and the primary
+// modifier is held for the shortcut, or pressed by accident, must scroll there
+// rather than resize the font (issue #3839).
+func TestAWheelGestureKeepsItsMeaningAcrossTabs(t *testing.T) {
+	options := freshOptions(t)
+	options.Keystore = &memKeys{}
+	clock := 10 * time.Second
+	options.Now = func() time.Duration { return clock }
+	state := newTestState(t, options)
+	state.sessions = append(state.sessions,
+		Session{ID: 1, term: newTerminal(80, 24)},
+		Session{ID: 2, term: newTerminal(80, 24)},
+	)
+	state.activeSessionID = 1
+	var canvas gfx.Canvas
+	state.Paint(&canvas, gfx.Size{Width: 1400, Height: 900})
+	for index := range state.sessions {
+		screen := state.sessions[index].term.screen
+		screen.Write([]byte(strings.Repeat("line\r\n", 300)))
+		screen.ScrollToBottom()
+	}
+	first, second := &state.sessions[0], &state.sessions[1]
+	start := state.terminalFontSize
+
+	// The wheel starts scrolling the first tab without the modifier.
+	state.terminalScroll(first, gfx.ScrollEvent{DeltaY: -120})
+	scrolled := second.term.screen.ViewOffset()
+	// Before it stops, the user switches to the second tab with the modifier
+	// held for the shortcut (or by accident); its momentum notches keep
+	// scrolling there instead of starting a zoom gesture.
+	clock += 50 * time.Millisecond
+	state.activeSessionID = 2
+	state.terminalScroll(second, gfx.ScrollEvent{Modifiers: keymap.Primary, DeltaY: -120})
+	if state.terminalFontSize != start {
+		t.Fatalf("a wheel gesture that moved to another tab zoomed to %v, want %v", state.terminalFontSize, start)
+	}
+	if got := second.term.screen.ViewOffset(); got <= scrolled {
+		t.Fatalf("the notches in the second tab did not keep scrolling: offset %d then %d", scrolled, got)
+	}
+	if state.terminalZoomSaveTimer != nil {
+		t.Fatal("scrolling across tabs scheduled a font-size save")
+	}
+
+	// After a pause a new gesture with the modifier held zooms from the second
+	// tab too.
+	clock += terminalZoomSaveDelay + time.Millisecond
+	state.terminalScroll(second, gfx.ScrollEvent{Modifiers: keymap.Primary, DeltaY: -120})
+	if state.terminalFontSize != start+1 {
+		t.Fatalf("a new gesture in the second tab with the modifier zoomed to %v, want %v", state.terminalFontSize, start+1)
+	}
+	// While it is still zooming, a modifier-free notch in the first tab makes
+	// the gesture a scroll for good, wherever the next notch lands.
+	clock += 50 * time.Millisecond
+	state.terminalScroll(first, gfx.ScrollEvent{DeltaY: -120})
+	clock += 50 * time.Millisecond
+	state.terminalScroll(second, gfx.ScrollEvent{Modifiers: keymap.Primary, DeltaY: -120})
+	if state.terminalFontSize != start+1 {
+		t.Fatalf("a gesture that lost the modifier in another tab zoomed to %v, want %v", state.terminalFontSize, start+1)
+	}
+	state.stopTerminalZoomSave()
 }
 
 // A Wake over several panes parses under one budget: the time a frame can

@@ -16,7 +16,7 @@ func (state *State) openSnippetPicker() {
 		return
 	}
 	palette := &state.commandPalette
-	palette.connect, palette.snippets = false, true
+	palette.connect, palette.snippets, palette.switchSession = false, true, 0
 	state.modal = modalCommandPalette
 	palette.search = text.Editor{}
 	palette.filtered = false
@@ -123,8 +123,9 @@ func (state *State) rebuildSnippetPicker() {
 		entry := &state.snippets.list[index]
 		palette.addDetailed(entry.Name, snippetDetail(entry), hitSnippetSendList.At(index))
 		last := &palette.entries[len(palette.entries)-1]
+		last.pinyin = entry.Name
 		last.setCommand(entry.Command)
-		last.hint = entry.Name + "\n" + entry.Command
+		last.recencyHint = entry.Name + "\n" + commandChipPreview(entry.Command)
 		last.searchOnly = folded
 		last.depth = depth
 	}

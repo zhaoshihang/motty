@@ -71,7 +71,7 @@ Motty はデスクトップの SSH クライアントです。ターミナル、
   <tr>
     <td width="50%" valign="top">
       <p><strong>ホストが散らからない。</strong>グループ、タグ、色、アイコンを付けられ、
-      OpenSSH config、PuTTY、MobaXterm など 11 種類の取り込み元から読み込めます。パスワードは
+      OpenSSH config、PuTTY、MobaXterm など 15 種類の取り込み元から読み込めます。パスワードは
       AES-256-GCM の保管庫へ、鍵はシステムのシークレットストアへ。</p>
     </td>
     <td width="50%" valign="top">
@@ -96,8 +96,8 @@ Motty はデスクトップの SSH クライアントです。ターミナル、
 コマンドパレットのコマンドで、マウスは必須ではありません。**限界も正直に：**
 [docs/remote-desktop.md](docs/remote-desktop.md) に VNC と RDP がまだできないことを
 列挙し、リリースノートには実機で検証したプラットフォームを書いています。
-**外へ何も送らない：**利用状況の収集はなく、更新確認は既定でオフで、有効にした
-ときだけ GitHub Releases を参照します。
+**利用状況は収集しません。** デスクトップ版は既定で `dl.motty.page` にアクセスして
+更新を確認します。**Settings > About** で **Check automatically** をオフにできます。
 
 ## インストール
 
@@ -108,13 +108,13 @@ Motty はデスクトップの SSH クライアントです。ターミナル、
 | --- | --- |
 | macOS (arm64, amd64) | `.dmg`、`.zip` |
 | Windows (amd64, arm64) | `.exe` インストーラー、ポータブル版 `.zip`（データは `motty.exe` の隣の `motty-data` に保存） |
-| Linux (amd64, arm64) | `.deb`、`.rpm`、`.tar.gz` |
+| Linux (amd64, arm64) | `.deb`、`.rpm`、`.tar.gz`、`.AppImage` |
 
 Windows 版は Windows 8 または Windows Server 2012 以降が必要です。ローカルターミナルには Windows 10 バージョン 1809 以降が必要です。
 
 macOS のビルドは、リリースに認証情報がある場合に署名と公証が行われます。
 Windows のビルドは、証明書が設定されている場合に署名されます。Linux のパッケージは
-署名されていません。AUR と `.AppImage` はまだ提供していません。
+署名されていません。AUR はまだ提供していません。
 
 パッケージマネージャーを使う場合：
 
@@ -131,6 +131,26 @@ cask は公証済みのディスクイメージをインストールし、自己
 インストールしたコピーは自動的に更新されます。Scoop はポータブル版をインストールします：その
 `motty-data` フォルダーはバージョンをまたいで保持され、更新には `scoop update motty` を
 使います。
+
+### Docker
+
+ブラウザー版はコンテナーで実行でき、ポート 8090 でページを配信します。
+`linux/amd64` と `linux/arm64` のイメージを Docker Hub の `t8y2/motty-web`
+と GitHub Container Registry の `ghcr.io/t8y2/motty` で公開しています。
+
+```sh
+docker run -d --name motty \
+  -p 8090:8090 \
+  -e MOTTY_PASSWORD='change-me' \
+  -v motty-data:/data \
+  t8y2/motty-web:latest
+```
+
+`http://localhost:8090` を開いてログインすると、ブラウザーでワークベンチを
+使えます。コンテナーが保存するデータはすべて `/data` ボリュームにあります。
+外部に公開する前に TLS を前段に置き、`MOTTY_SECURE_COOKIES=1` を設定
+してください。オプションと制限は
+[Docker](https://motty.page/en/docs/guides/docker) を参照してください。
 
 ## クイックスタート
 
@@ -166,6 +186,9 @@ PowerShell に `wsl` と入力するのではなく、ここでディストリ�
 `motty --reuse-window --dir "プロジェクト A"` のように `--reuse-window` を付けると、
 最後に開いた Motty ウィンドウに新しいタブを追加し、そのウィンドウを前面に表示します。
 Motty が起動していない場合は通常どおりウィンドウを開きます。
+`--command "adb devices"` を付けると、シェルの準備ができたときにユーザーが入力した
+ようにその 1 行を実行します。実行後も対話シェルは開いたままで、そのコマンドは
+このターミナルだけでシェルに保存された起動コマンドを置き換えます。
 
 | 操作 | macOS | Windows / Linux |
 | --- | --- | --- |
@@ -234,14 +257,15 @@ Kitty/iTerm2/SIXEL の画像の表示、スニペットの送信、分割タブ�
 デフォルトではオフです）。
 
 ホストは、グループ化、タグ付け、検索ができ、OpenSSH の設定、PuTTY、
-Xshell、MobaXterm、WindTerm、Electerm、Netcatty、SecureCRT、FinalShell、Xterminal、XPipe からインポートできます。TOTP/HOTP のシードは
+Xshell、MobaXterm、WindTerm、Electerm、Netcatty、SecureCRT、FinalShell、Xterminal、XPipe、Tabby、WinSCP、Remote Desktop Manager、UniTerm、mRemoteNG からインポートできます。TOTP/HOTP のシードは
 保管庫に保存して、自動で入力できます。保存したパスワードと鍵のパスフレーズは、
 AES-256-GCM の保管庫に、対応するホストの下に保存されます。保管庫の鍵は
 システムのシークレットストアに保存され、それがない場合は保管庫の隣の鍵ファイルに保存されます
 （ポータブル版でも同様です）。
 Electerm と Netcatty からのインポートでは、明示的な同意のもとで、読み取り可能な SSH のパスワードを保存できます。
 再インポート時には、不足しているパスワードだけが補われます。
-SecureCRT、FinalShell、Xterminal、XPipe の保存済みパスワードは暗号化されているため、インポートされるのは接続情報だけです。
+SecureCRT、FinalShell、Xterminal、XPipe、mRemoteNG の保存済みパスワードは暗号化されているため、インポートされるのは接続情報だけです。
+UniTerm の暗号化されたエクスポートは、エクスポートパスワードで保存済みのログインパスワードを解除できます。
 
 ### 別のアプリなしでファイルを扱う
 
@@ -312,12 +336,12 @@ stdio で起動し、あなたがエージェントに開放したホストで�
 ### バックアップと同期
 
 暗号化された `.mottybak` のエクスポートに加えて、WebDAV、
-S3 互換のストレージ、GitHub Gist を通じたレコード単位の同期に対応しています。レコードはハイブリッド論理クロックと
+S3 互換のストレージ、GitHub Gist、Gitea/GitLab/CNB リポジトリを通じたレコード単位の同期に対応しています。レコードはハイブリッド論理クロックと
 90 日間の削除の墓標を持つため、あるコンピューターが別のコンピューターを上書きすることなく、各コンピューターの状態が収束します。
 タブ、ウィンドウのレイアウト、ショートカット、フォント、鍵のパス、クラウドの認証情報は、
 ローカルにとどまります。
 
-リモートの WebDAV と S3 のアドレスには、デフォルトで HTTPS が必要です。信頼できる LAN の
+リモートの WebDAV、S3、Gitea/GitLab リポジトリのアドレスには、デフォルトで HTTPS が必要です。信頼できる LAN の
 サービスを HTTP で使うには、その設定フォームの下部にある **Allow insecure remote HTTP** にチェックを入れてください。
 接続は暗号化されず、認証の詳細が傍受される可能性があります。それでも、バックアップファイルはアップロード前に暗号化されます。
 この選択は、このコンピューターに保存されます。
@@ -330,7 +354,7 @@ S3 互換のストレージ、GitHub Gist を通じたレコード単位の同�
 - このリポジトリの隣に `../viva` としてチェックアウトした Viva フレームワーク。Viva は
   独自のライセンスを持つ別のプロジェクトで、同梱はしていません。
 - Metal と Xcode のコマンドラインツールを備えた macOS、Windows 10/11、または
-  X11 を備えた Linux。
+  X11 または Wayland（GTK 3）を備えた Linux。
 
 ```sh
 git clone https://github.com/t8y2/motty
@@ -380,8 +404,9 @@ go run ./cmd/viva package -C ../motty --target linux --arch amd64 --format tar.g
 - AI プロバイダーのキーは保管庫に保存されます。ターミナルのコンテキストはデフォルトで伏せられ、
   エージェントのコマンドは承認のゲートを通ります。
 - MCP サーバーはデフォルトでオフで、ループバックのみ、Bearer トークンで保護されています。
-- Motty にはアナリティクスはありません。オプションのアップデートの確認は GitHub Releases に接続し、
-  デフォルトではオフです。
+- Motty は利用状況を収集しません。デスクトップ版は既定で `dl.motty.page` にアクセスして
+  更新を自動で確認し、必要に応じて GitHub Releases を参照します。
+  自動確認を止めるには、**Settings > About** で **Check automatically** をオフにします。
 
 承認のゲートは安全のための制御であり、サンドボックスではありません。誤ったコマンドが許されない
 ホストにエージェントを向けないでください。

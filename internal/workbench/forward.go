@@ -92,11 +92,17 @@ func (state *State) initForwardList() {
 		if row >= 0 && row < len(state.forwards) {
 			return int(state.forwards[row].ID)
 		}
+		if browser, ok := state.forwardBrowserAt(row); ok {
+			return forwardBrowserKeyBase + int(browser.sessionID&(forwardBrowserKeyBase-1))
+		}
 		return row
 	}
 	state.forwardList.Label = func(row int) string {
 		if row >= 0 && row < len(state.forwards) {
 			return state.forwards[row].Label
+		}
+		if _, ok := state.forwardBrowserAt(row); ok {
+			return state.messages.ForwardSSHBrowser
 		}
 		return ""
 	}
@@ -542,7 +548,7 @@ func (editor *forwardEditor) validate(state *State) string {
 			return state.messages.ErrForwardPortInvalid
 		}
 		destination := editor.value(forwardFieldDestinationHost)
-		if destination == "" || strings.ContainsAny(destination, " \t\r\n") {
+		if !portforward.ValidDestinationHost(destination) {
 			return state.messages.ErrForwardDestinationRequired
 		}
 	}
@@ -759,6 +765,10 @@ func (state *State) clickForwards(id gfx.ID) {
 		if forwardID, ok := id.In(hitForwardRowRemoveList); ok {
 			state.removeForwardByID(uint32(forwardID))
 		}
+	case id.Scope() == hitForwardBrowserStopList:
+		if sessionID, ok := id.In(hitForwardBrowserStopList); ok {
+			state.stopForwardBrowser(uint32(sessionID))
+		}
 	}
 }
 
@@ -803,36 +813,57 @@ func (state *State) toggleForwardByID(id uint32) {
 	if !ok {
 		return
 	}
-	if forward.runner != nil || forward.pending || forward.starting {
-		tunnelID := forward.sessionID
-		forward.stop()
-		forward.lastError = ""
-		forward.refresh(state.messages, state.forwardHostAvailable(*forward))
-		state.releaseForwardTunnel(tunnelID)
-		state.syncLinkWatch()
+	if forwardRunnerActive(forward) {
+		state.stopForwardRecord(forward)
 		state.status = state.messages.ForwardStoppedStatus + forward.Label
 		return
 	}
+	if state.beginForwardStart(forward) {
+		state.save()
+	}
+}
+
+// forwardRunnerActive reports whether a forward currently runs, waits for a
+// connection or asks the server for its listener.
+func forwardRunnerActive(forward *forwardRecord) bool {
+	return forward.runner != nil || forward.pending || forward.starting
+}
+
+// stopForwardRecord stops whatever a forward is doing and clears its error,
+// leaving the saved record in place.
+func (state *State) stopForwardRecord(forward *forwardRecord) {
+	tunnelID := forward.sessionID
+	forward.stop()
+	forward.lastError = ""
+	forward.refresh(state.messages, state.forwardHostAvailable(*forward))
+	state.releaseForwardTunnel(tunnelID)
+	state.syncLinkWatch()
+}
+
+// beginForwardStart starts a stopped forward over a tab or forward tunnel to
+// its host, or dials one in the background when no connection is open. It
+// reports whether the forward became pending, which is when the caller saves.
+func (state *State) beginForwardStart(forward *forwardRecord) bool {
 	forward.reviveSessionID = 0
 	host, ok := state.forwardHost(*forward)
 	if !ok {
 		forward.lastError = state.messages.ForwardHostUnavailable
 		forward.refresh(state.messages, false)
 		state.status = state.messages.ForwardHostUnavailable
-		return
+		return false
 	}
 	// A running forward already holds the port: say so before dialing anything.
 	if message := state.forwardPortConflict(*forward); message != "" {
 		state.failForward(forward, message)
-		return
+		return false
 	}
 	if session := state.connectedSessionForHost(host); session != nil {
 		state.startForward(forward, session)
-		return
+		return false
 	}
 	if tunnel := state.connectedForwardTunnel(host); tunnel != nil {
 		state.startForward(forward, &tunnel.session)
-		return
+		return false
 	}
 	// No tab carries a connection to this host: dial one for the forwards alone,
 	// so a tunnel never costs a terminal window.
@@ -850,7 +881,7 @@ func (state *State) toggleForwardByID(id uint32) {
 		state.dialForwardTunnel(tunnel)
 		state.syncLinkWatch()
 	}
-	state.save()
+	return true
 }
 
 // forwardPortConflict reports the message of a running forward that already
@@ -935,6 +966,7 @@ func (state *State) startForward(forward *forwardRecord, session *Session) {
 		Destination:      forward.destination(),
 		Mode:             forward.Mode,
 		AllowNonLoopback: true,
+		ListenLocal:      state.options.ListenLocal,
 		Dial:             dial,
 		Notify:           state.options.Invalidate,
 	})
@@ -961,6 +993,12 @@ func (state *State) startRemoteForward(forward *forwardRecord, session *Session)
 	listenAddress := forward.listenAddress()
 	destination := forward.destination()
 	listen := session.conn.Listen
+	// A remote forward listens on the server and dials the destination from the
+	// client. A page has no stack to dial with, so its client side is the relay.
+	dial := (&net.Dialer{}).DialContext
+	if state.options.DialDirect != nil {
+		dial = state.options.DialDirect
+	}
 	go func() {
 		runner, err := portforward.Start(portforward.Config{
 			ListenAddress:    listenAddress,
@@ -968,7 +1006,7 @@ func (state *State) startRemoteForward(forward *forwardRecord, session *Session)
 			Mode:             portforward.ModeRemote,
 			AllowNonLoopback: true,
 			Listen:           listen,
-			Dial:             (&net.Dialer{}).DialContext,
+			Dial:             dial,
 			Notify:           state.options.Invalidate,
 		})
 		state.forwardStarts <- forwardStartResult{forwardID: forwardID, startID: startID, runner: runner, err: err}
@@ -1198,34 +1236,11 @@ func (state *State) restoreForwards(saved []savedForward) {
 func (state *State) restoreForwardsWithBindAddresses(saved []savedForward, addresses map[string]string) {
 	previous := state.forwards
 	state.forwards = nil
-	wanted := make([]uint32, len(saved))
+	numbers := savedForwardNumbers(saved)
 	for index, entry := range saved {
-		wanted[index] = entry.ID
-	}
-	numbers := recordNumbers(wanted)
-	next := uint32(1)
-	for index, entry := range saved {
-		mode, modeOK := restoreForwardMode(entry.Mode)
-		if !modeOK || entry.Label == "" || entry.HostAddress == "" || entry.HostPort == 0 || entry.LocalPort == 0 {
+		forward, ok := forwardRecordFromSaved(entry, numbers[index])
+		if !ok {
 			continue
-		}
-		if (mode == portforward.ModeLocal || mode == portforward.ModeRemote) && (entry.DestinationHost == "" || entry.DestinationPort == 0) {
-			continue
-		}
-		if numbers[index] == 0 {
-			numbers[index] = freeRecordNumber(numbers, &next)
-		}
-		forward := forwardRecord{
-			ID: numbers[index], Label: entry.Label, Mode: mode,
-			HostLabel: entry.HostLabel, HostAddress: entry.HostAddress, HostUser: entry.HostUser, HostPort: entry.HostPort,
-			LocalPort: entry.LocalPort, Resume: entry.Resume, AutoStart: entry.AutoStart, ViaShell: entry.ViaShell, Relay: entry.Relay,
-		}
-		if !modeUsesServerDestination(mode) {
-			forward.ViaShell, forward.Relay = false, ""
-		}
-		if mode == portforward.ModeLocal || mode == portforward.ModeRemote {
-			forward.DestinationHost = entry.DestinationHost
-			forward.DestinationPort = entry.DestinationPort
 		}
 		forward.BindAddress = forwardBindAddressFrom(forward, addresses)
 		// A number tells which record this is; an older save without one falls
@@ -1305,8 +1320,10 @@ func (state *State) refreshForwards() {
 	state.refreshForwardCount()
 }
 
+// refreshForwardCount counts the rows the forwards page lists: the saved
+// forwards and the running SSH browsers.
 func (state *State) refreshForwardCount() {
-	state.forwardCountText = fmt.Sprintf(state.messages.ForwardCountFmt, len(state.forwards))
+	state.forwardCountText = fmt.Sprintf(state.messages.ForwardCountFmt, state.forwardListRows())
 }
 
 func (state *State) forwardHost(forward forwardRecord) (Host, bool) {

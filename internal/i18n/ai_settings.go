@@ -2,6 +2,12 @@ package i18n
 
 // AISettingsMessages are the texts of the assistant's settings section.
 type AISettingsMessages struct {
+	AIDefaultModelGroup    string
+	AIDefaultModelRow      string
+	AIDefaultModelDesc     string
+	AIDefaultModelNone     string
+	AIDefaultModelSearchPH string
+
 	Title       string
 	Description string
 	// StoreErrorFmt takes the reason the assistant's database could not be used.
@@ -92,6 +98,10 @@ type AISettingsMessages struct {
 	CLIAuthSigningIn        string
 	CLIAuthFailed           string
 	CLIAuthCanceled         string
+	CLIAuthCanceledCleared  string
+	CLIAuthReplaceTitle     string
+	CLIAuthReplaceBody      string
+	CLIAuthReplaceConfirm   string
 	CLIAuthTimeout          string
 	CLIAuthSensitive        string
 	CLIErrInstall           string
@@ -266,47 +276,79 @@ type AISettingsMessages struct {
 	MCPHTTPTitle       string
 	MCPHTTPDescription string
 	MCPEnableDesc      string
-	MCPPort            string
-	MCPPortDesc        string
-	MCPPortAutomatic   string
-	MCPPortInvalid     string
-	MCPListenFailedFmt string
-	MCPMode            string
-	MCPModeDesc        string
-	MCPModeObserve     string
-	MCPModeAsk         string
-	MCPEndpoint        string
-	MCPNotRunning      string
-	MCPOff             string
-	MCPCommand         string
-	MCPCopy            string
-	MCPCopied          string
-	MCPCopyFailed      string
-	MCPToken           string
-	MCPTokenDesc       string
-	MCPReset           string
-	MCPResetDone       string
-	MCPConfig          string
-	MCPConfigDesc      string
-	MCPCopyURL         string
-	MCPCopyToken       string
-	MCPAntigravityHint string
-	MCPClaudeHint      string
-	MCPCursorHint      string
-	MCPCodexHint       string
-	MCPCherryHint      string
-	MCPCodeBuddyHint   string
-	MCPDeepSeekHint    string
-	MCPOpenCodeHint    string
-	MCPPiHint          string
-	MCPQoderHint       string
-	MCPTraeHint        string
-	MCPVSCodeHint      string
-	MCPWindsurfHint    string
-	MCPWorkBuddyHint   string
-	MCPZCodeHint       string
-	MCPClientLabel     string
-	MCPPreviewHint     string
+
+	MCPHostTerminals     string
+	MCPHostTerminalsDesc string
+	MCPHostToolsOn       string
+	MCPHostToolsNoHosts  string
+	MCPHostToolsNeedFull string
+
+	// The page's sections, in the order a reader sets external access up.
+	MCPSecConnect               string
+	MCPSecConnectVia            string
+	MCPSecPermissions           string
+	MCPSecScope                 string
+	MCPSecService               string
+	MCPSecActivity              string
+	MCPRunningFmt               string
+	MCPViaHTTPShort             string
+	MCPViaStdioShort            string
+	AgentModeAllowAll           string
+	MCPListenHost               string
+	MCPListenHostDesc           string
+	MCPListenHostInvalidRow     string
+	MCPListenHostWarning        string
+	MCPListenHostRemoteURLFmt   string
+	MCPListenHostSpecificIPNote string
+	MCPPortInvalidRow           string
+	MCPPort                     string
+	MCPPortDesc                 string
+	MCPPortAutomatic            string
+	MCPPortInvalid              string
+	MCPListenFailedFmt          string
+	MCPMode                     string
+	MCPModeDesc                 string
+	MCPModeObserve              string
+	MCPModeAsk                  string
+	MCPEndpoint                 string
+	MCPNotRunning               string
+	MCPOff                      string
+	MCPCommand                  string
+	MCPCopy                     string
+	MCPCopyEntry                string
+	MCPEntryHintFmt             string
+	MCPCopied                   string
+	MCPCopyFailed               string
+	MCPToken                    string
+	MCPTokenDesc                string
+	MCPReset                    string
+	MCPResetDone                string
+	MCPConfig                   string
+	MCPConfigDesc               string
+	MCPCopyURL                  string
+	MCPCopyToken                string
+	MCPAntigravityHint          string
+	MCPClaudeHint               string
+	MCPCursorHint               string
+	MCPCodexHint                string
+	MCPCherryHint               string
+	MCPCodeBuddyHint            string
+	MCPDeepSeekHint             string
+	MCPOpenCodeHint             string
+	MCPPiHint                   string
+	MCPQoderHint                string
+	MCPTraeHint                 string
+	MCPVSCodeHint               string
+	MCPWindsurfHint             string
+	MCPWorkBuddyHint            string
+	MCPZCodeHint                string
+	MCPClientLabel              string
+	MCPPreviewHint              string
+
+	MCPTransferDirectory       string
+	MCPTransferDirectoryDesc   string
+	MCPTransferDirectoryUnset  string
+	MCPTransferDirectoryChoose string
 
 	MCPModeAllowAll    string
 	MCPAllowAllTitle   string
@@ -343,6 +385,9 @@ type AISettingsMessages struct {
 	AgentHostsSearchHint     string
 	AgentConfig              string
 	AgentConfigDesc          string
+	AgentCommandPath         string
+	AgentCommandPathDesc     string
+	AgentCommandPathAuto     string
 	AgentActivity            string
 	AgentActivityNone        string
 	AgentActivityDesc        string

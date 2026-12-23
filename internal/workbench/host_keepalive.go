@@ -282,7 +282,7 @@ func idleSeesSecretPrompt(t *terminal) bool {
 	if t == nil || t.screen == nil || t.screen.Modes().AltScreen {
 		return false
 	}
-	if t.screen.ViewOffset() != 0 {
+	if t.scrolledBack() {
 		return true
 	}
 	cursor := t.screen.Cursor()
@@ -327,15 +327,38 @@ func idleKeepAliveConsole(session *Session) bool {
 // told the terminal where its line editor is, but offers no command start to
 // wait for, so it keeps the behaviour it had. A shell that reports nothing at
 // all is read from the screen.
-func (t *terminal) idleProbeReady() bool {
+//
+// An integrated shell can stop reporting too: an interactive child it started
+// (su to another user, sudo -s, a nested ssh) does not carry the parent's
+// hooks, so no marker arrives until the child exits (#3232). That prompt is
+// proven from the screen, as for a shell that never reported.
+func (t *terminal) idleProbeReady(now time.Duration) bool {
 	if t.idleConsole {
 		return true
 	}
 	if t.commandReporting {
-		return t.screen.AtPrompt()
+		return t.screen.AtPrompt() || t.idleNestedShellPrompt(now)
 	}
 	if t.folderIntegrationSeen {
-		return t.promptIdle()
+		return t.promptIdle() || t.idleNestedShellPrompt(now)
+	}
+	return t.idleShellPrompt()
+}
+
+// idleNestedShellPrompt is the screen-line proof for an integrated shell whose
+// markers have stopped because an interactive child owns the terminal. It adds
+// the guards the assistant's nested-prompt proof keeps (#2152): no injection is
+// waiting to type into that child, no login command step is in flight, no
+// program asked for its own key mode, and the terminal has been quiet long
+// enough for the prompt to be settled output rather than a line a program is
+// still printing before it reads input.
+func (t *terminal) idleNestedShellPrompt(now time.Duration) bool {
+	if t.injection.holding() || t.injection.subshell.pending ||
+		t.initializing() || t.screen.KeyboardFlags() != 0 {
+		return false
+	}
+	if now < t.lastShellOutput || now-t.lastShellOutput < aiPromptQuiet {
+		return false
 	}
 	return t.idleShellPrompt()
 }
@@ -349,7 +372,10 @@ func (t *terminal) idleProbeReady() bool {
 // the shell-prompt shape, and a running command leaves the cursor on its own
 // output, so neither receives the probe.
 func (t *terminal) idleShellPrompt() bool {
-	before, full, ok := t.screen.LiveCursorRow()
+	return emptyShellPrompt(t.screen.LiveCursorRow())
+}
+
+func emptyShellPrompt(before, full string, ok bool) bool {
 	if !ok {
 		return false
 	}
@@ -428,7 +454,7 @@ func (state *State) runIdleKeepAlive(session *Session, now time.Duration) {
 	// transfer itself writes straight to the shell and does not refresh
 	// idleLastInput, so the probe must stand aside for it. transferBusy covers
 	// an offered ZMODEM transfer before the user has accepted it.
-	if t.transferHoldsInput || session.transferBusy() {
+	if t.expect != nil || t.transferHoldsInput || session.transferBusy() {
 		t.idleLastInput = now
 		return
 	}
@@ -444,7 +470,7 @@ func (state *State) runIdleKeepAlive(session *Session, now time.Duration) {
 	}
 	if t.passwordHint != "" || t.exec != nil || t.suggestionPending != nil ||
 		t.screen.Modes().AltScreen || t.promptDirty || idleSeesSecretPrompt(t) ||
-		!t.idleProbeReady() {
+		!t.idleProbeReady(now) {
 		t.idleLastInput = now
 		return
 	}

@@ -2,6 +2,9 @@ package workbench
 
 import (
 	"fmt"
+	"net"
+	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -114,7 +117,8 @@ func (state *State) aiAgentModeLabel(mode gate.Mode) string {
 	case gate.ModeAsk:
 		return state.messages.AISettings.AgentModeRun
 	case gate.ModeAllowAll:
-		return state.messages.AISettings.MCPModeAllowAll
+		// Its own words: the HTTP access level beside it offers "Allow all" too.
+		return state.messages.AISettings.AgentModeAllowAll
 	}
 	return state.messages.AISettings.AgentModeObserve
 }
@@ -211,23 +215,22 @@ func (page *settingsPage) aiText(height float32, value string, size float32, wei
 // aiFrame declares a row's name and explanation, wrapping to the room the control
 // leaves, and the control at the right edge. control declares the control; the row
 // is declared as the page's own rows are (settingsPage.line), only the height and
-// the explanation's color differ.
+// the explanation's color differ. The words are plain text and never flip a switch.
 func (page *settingsPage) aiFrame(height float32, label, description string, descriptionColor gfx.Color, control func()) {
-	page.aiFrameFor(gfx.ID{}, height, label, description, descriptionColor, control)
+	page.aiFrameAt(label, height, label, description, descriptionColor, control)
 }
 
-// aiFrameFor is aiFrame whose words label the control with that identity (see
-// lineFor): pressing them flips the switch that control declares.
-func (page *settingsPage) aiFrameFor(labelFor gfx.ID, height float32, label, description string, descriptionColor gfx.Color, control func()) {
+// aiFrameAt is aiFrame whose row a search opens by anchor rather than by
+// its words, for a row named by something the user typed.
+func (page *settingsPage) aiFrameAt(anchor string, height float32, label, description string, descriptionColor gfx.Color, control func()) {
 	pal := page.state.pal
-	row := page.rowOf(height).PadX(18).Gap(24)
-	page.matchAnchor(label, row, 0)
+	row := page.growRow().MinHeight(height).PadX(18).Gap(24)
+	page.matchAnchor(anchor, row, 0)
 	row.Children(func() {
-		words := ui.Column().Grow(1).Children(func() {
-			ui.Text(label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(pal.text).LineHeight(21)
-			ui.Paragraph(description, settingsDescLines).FontSize(metrics.FontSizeS).Color(descriptionColor).LineHeight(15).MarginSides(1, 0, 0, 0)
+		ui.Column().Grow(1).Children(func() {
+			ui.Text(label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(pal.text)
+			ui.Paragraph(description, 0).FontSize(metrics.FontSizeS).Color(descriptionColor).MarginSides(1, 0, 0, 0)
 		})
-		page.labels(labelFor, words, label, false)
 		control()
 	})
 }
@@ -248,31 +251,156 @@ const (
 	aiStepsControlWidth = float32(160)
 )
 
+var hitAIDefaultModelSelect = tree.ID(settingsHits, "ai-default-model-select")
+
+type aiDefaultModelChoice struct {
+	label  string
+	detail string
+	search string
+}
+
+// aiProviderDetail tells providers with the same display name apart by what
+// the user configured to reach them.
+func aiProviderDetail(provider store.Provider) string {
+	if store.IsCLIKind(provider.Kind) {
+		if provider.CLIPath != "" {
+			if base := filepath.Base(provider.CLIPath); base != "." && base != string(filepath.Separator) {
+				return base
+			}
+		}
+		return provider.Kind
+	}
+	if parsed, err := url.Parse(provider.BaseURL); err == nil && parsed.Host != "" {
+		return parsed.Host
+	}
+	if provider.BaseURL != "" {
+		return provider.BaseURL
+	}
+	return provider.ID
+}
+
+func (state *State) paintAIDefaultModelCard(page *settingsPage) {
+	m, pal := state.messages.AISettings, state.pal
+	cfg := &state.ai.cfg
+	options := cfg.defaultModelOptions[:0]
+	keys := cfg.defaultModelKeys[:0]
+	activeProvider, activeModel := state.aiDefaultModel()
+	nameCounts := make(map[string]int, len(state.ai.providers))
+	for _, provider := range state.ai.providers {
+		if provider.Enabled {
+			nameCounts[provider.Name]++
+		}
+	}
+	for _, provider := range state.ai.providers {
+		if !provider.Enabled {
+			continue
+		}
+		isCLI := store.IsCLIKind(provider.Kind)
+		selected := state.aiProviderModel(provider)
+		providerDetail := provider.Name
+		if nameCounts[provider.Name] > 1 {
+			if extra := aiProviderDetail(provider); extra != "" && extra != providerDetail {
+				providerDetail += " · " + extra
+			}
+		}
+		addModel := func(model store.Model) {
+			fullLabel := state.aiModelLabel(isCLI, model)
+			primary, groupSuffix, hasGroup := strings.Cut(fullLabel, " · ")
+			detail := providerDetail
+			if hasGroup && strings.TrimSpace(groupSuffix) != "" {
+				detail = providerDetail + " · " + strings.TrimSpace(groupSuffix)
+			} else {
+				primary = fullLabel
+			}
+			key := provider.ID + "\x00" + model.Name
+			keys = append(keys, key)
+			options = append(options, aiDefaultModelChoice{
+				label:  primary,
+				detail: detail,
+				search: providerDetail + " " + provider.Name + " " + model.Name + " " + fullLabel,
+			})
+		}
+		listed := false
+		for _, model := range state.ai.models {
+			if model.ProviderID != provider.ID || (!model.Enabled && model.Name != selected) || !state.aiOffersModel(provider.ID, model.Name) {
+				continue
+			}
+			listed = listed || model.Name == selected
+			addModel(model)
+		}
+		if selected != "" && !listed {
+			addModel(store.Model{Name: selected})
+		}
+	}
+	cfg.defaultModelOptions = options
+	cfg.defaultModelKeys = keys
+	page.group(m.AIDefaultModelGroup, func() {
+		controlWidth := min(float32(320), max(float32(210), page.width*0.44), max(page.width-60, 0))
+		if len(options) == 0 {
+			page.lineWith(m.AIDefaultModelRow, m.AIDefaultModelDesc, controlWidth, func() {
+				ui.Text(m.AIDefaultModelNone).FontSize(metrics.FontSizeS).Color(pal.muted).TextEnd()
+			})
+			return
+		}
+		cfg.defaultModelChoice = activeProvider + "\x00" + activeModel
+		page.lineWith(m.AIDefaultModelRow, m.AIDefaultModelDesc, controlWidth, func() {
+			combo := ui.Combobox(&cfg.defaultModelChoice, cfg.defaultModelKeys, nil, m.AIDefaultModelRow).
+				Describe(func(i int) ui.ComboboxOption {
+					opt := cfg.defaultModelOptions[i]
+					return ui.ComboboxOption{Label: opt.label, Detail: opt.detail, Search: opt.search}
+				}).
+				Placeholder(m.AIDefaultModelSearchPH).
+				Empty(m.ModelsSearchEmpty).
+				Width(controlWidth).
+				Hit(hitAIDefaultModelSelect, m.AIDefaultModelRow)
+			if combo.Changed() {
+				if providerID, modelName, ok := strings.Cut(cfg.defaultModelChoice, "\x00"); ok && providerID != "" && modelName != "" {
+					state.aiSetGlobalDefaultModel(providerID, modelName)
+				}
+			}
+		})
+	})
+}
+
 // paintAISettings paints the assistant's category: providers, models and how
 // it behaves.
 func (state *State) paintAISettings(page *settingsPage) {
 	state.paintAISettingsHead(page)
 	page.groups(func() {
-		state.paintAIProviders(page)
-		state.paintAICLIAuth(page)
-		state.paintAIModels(page)
-		state.paintAIBehaviour(page)
-		m, cfg := state.messages.AISettings, &state.ai.cfg
-		page.group(m.Instructions, func() {
-			ui.Column().Pad(18).Gap(10).Children(func() {
-				ui.Wrap(m.InstructionsDesc).FontSize(metrics.FontSizeS).LineHeight(18).Color(state.pal.muted)
-				ui.TextArea(&cfg.instructions, m.Instructions, m.InstructionsPH, ui.WithID(hitAIInstructions)).FillWidth().Height(144)
-				ui.Row().Children(func() {
-					count := utf8.RuneCountInString(cfg.instructions)
-					overLimit := count > agent.MaxInstructionRunes
-					color := state.pal.muted
-					if overLimit {
-						color = state.pal.danger
-					}
-					ui.Text(fmt.Sprintf("%d / %d", count, agent.MaxInstructionRunes)).FontSize(metrics.FontSizeS).Color(color)
-					ui.Spacer()
-					page.button(hitAISaveInstructions, m.FormSave, aiButtonPrimary, overLimit || cfg.instructions == state.ai.settings.instructions)
-				})
+		switch state.settingsSubTab() {
+		case settingsTabAIBehavior:
+			state.paintAIBehaviour(page)
+			state.paintAIInstructions(page)
+			state.paintAIHistory(page)
+		case settingsTabAISafety:
+			state.paintAISafety(page)
+		default:
+			state.paintAIDefaultModelCard(page)
+			state.paintAIProviders(page)
+			state.paintAICLIAuth(page)
+			state.paintAIModels(page)
+		}
+	})
+}
+
+// paintAIInstructions is the group of the user's own instructions to the
+// assistant.
+func (state *State) paintAIInstructions(page *settingsPage) {
+	m, cfg := state.messages.AISettings, &state.ai.cfg
+	page.group(m.Instructions, func() {
+		ui.Column().Pad(18).Gap(10).Children(func() {
+			ui.Wrap(m.InstructionsDesc).FontSize(metrics.FontSizeS).Color(state.pal.muted)
+			ui.TextArea(&cfg.instructions, m.Instructions, m.InstructionsPH, ui.WithID(hitAIInstructions)).FillWidth().Height(144)
+			ui.Row().Children(func() {
+				count := utf8.RuneCountInString(cfg.instructions)
+				overLimit := count > agent.MaxInstructionRunes
+				color := state.pal.muted
+				if overLimit {
+					color = state.pal.danger
+				}
+				ui.Text(fmt.Sprintf("%d / %d", count, agent.MaxInstructionRunes)).FontSize(metrics.FontSizeS).Color(color)
+				ui.Spacer()
+				page.button(hitAISaveInstructions, m.FormSave, aiButtonPrimary, overLimit || cfg.instructions == state.ai.settings.instructions)
 			})
 		})
 	})
@@ -285,16 +413,38 @@ func (state *State) paintMCPSettings(page *settingsPage) {
 	page.groups(func() { state.paintAIMCP(page) })
 }
 
+// aiLoadSettingsOnce queues the first load of the assistant's stored choices,
+// for a page or a search that needs them before anything opened the assistant.
+// A queue that refused the work leaves the load to be asked for again.
+func (state *State) aiLoadSettingsOnce() {
+	cfg := &state.ai.cfg
+	if state.ai.storeTried || cfg.loadPosted {
+		return
+	}
+	cfg.loadPosted = state.aiPost(func(s *State) {
+		s.ai.cfg.loadPosted = false
+		if !s.aiSettingsVisible() {
+			return
+		}
+		switch s.settingsCategory {
+		case settingsAssistant, settingsMCP:
+			s.aiSettingsOpened()
+		default:
+			if strings.TrimSpace(s.settings.search.String()) != "" {
+				// Search needs the provider rows without opening either page.
+				_, _ = s.aiStore()
+			}
+		}
+	})
+}
+
 // paintAISettingsHead queues the first load of the stored choices and shows why
 // the last change could not be stored.
 func (state *State) paintAISettingsHead(page *settingsPage) {
 	cfg := &state.ai.cfg
-	if !state.ai.storeTried && !cfg.loadPosted {
-		// A page restored at startup is painted before it was opened; load the
-		// choices off the paint path.
-		cfg.loadPosted = true
-		state.aiPost(func(s *State) { s.aiSettingsOpened() })
-	}
+	// A page restored at startup is painted before it was opened; load the
+	// choices off the paint path.
+	state.aiLoadSettingsOnce()
 
 	if cfg.notice != "" {
 		ui.Text(cfg.notice).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(state.pal.danger).LineHeight(20).MarginSides(-4, 4, 8, 4)
@@ -332,15 +482,15 @@ func (state *State) paintAIProviders(page *settingsPage) {
 			// itself, before its children paint, so a press on one of them is theirs
 			// (a later hit wins at a point). A deferred page hit would be painted over
 			// them and swallow their presses.
-			row := ui.Column().Height(aiProviderRowHeight)
+			row := ui.Column().MinHeight(aiProviderRowHeight)
 			row.HitWith(hitAISetProviderRow.At(index), provider.Name, gfx.HitOptions{Role: gfx.RoleButton, Selected: isSelected})
 			row.Children(func() {
 				ui.Row().Grow(1).MarginSides(4, 6, 4, 6).PadX(12).Gap(18).Items(ui.Center).Background(background).Radius(radius.control).Children(func() {
 					ui.Row().Grow(1).Shrink(1).Gap(12).Items(ui.Center).Children(func() {
 						ui.Icon(aiProviderIcon(provider)).Size(20, 20).Color(nameColor).Shrink(0)
 						ui.Column().Grow(1).Shrink(1).Children(func() {
-							ui.Text(provider.Name).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(nameColor).LineHeight(21)
-							ui.Text(state.aiProviderMeta(provider)).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(18)
+							ui.Text(provider.Name).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(nameColor)
+							ui.Text(state.aiProviderMeta(provider)).FontSize(metrics.FontSizeS).Color(pal.muted)
 						})
 					})
 					ui.Row().Gap(8).Items(ui.Center).Shrink(0).Children(func() {
@@ -364,7 +514,9 @@ func (state *State) paintAIProviders(page *settingsPage) {
 				})
 			})
 		}
-		page.rowOf(aiFooterRowHeight).PadX(18).Gap(12).Children(func() {
+		footer := page.rowOf(aiFooterRowHeight).PadX(18).Gap(12)
+		page.matchAnchor(m.ProviderAdd, footer, 0)
+		footer.Children(func() {
 			if len(providers) == 0 {
 				ui.Text(m.ProvidersEmpty).FontSize(metrics.FontSizeS).Color(pal.muted)
 			}
@@ -472,7 +624,7 @@ func (state *State) paintAIModels(page *settingsPage) {
 		if cfg.probeCancel != nil && cfg.probingProvider == provider.ID && cfg.probingModel == "" {
 			probeLabel = m.ModelsProbeCancel
 		}
-		page.aiFrame(settingsRowHeight, fmt.Sprintf(m.ModelsOfFmt, provider.Name), description, pal.muted, func() {
+		page.aiFrameAt(settingsModelsAnchor, settingsRowHeight, fmt.Sprintf(m.ModelsOfFmt, provider.Name), description, pal.muted, func() {
 			ui.Row().Gap(8).Items(ui.Center).Shrink(0).Children(func() {
 				probeButton := page.button(hitAISetModelProbeAll, probeLabel, aiButtonOutline, total == 0)
 				if probeLabel == m.ModelsProbeAll {
@@ -492,7 +644,9 @@ func (state *State) paintAIModels(page *settingsPage) {
 		if total == 0 {
 			page.aiText(aiModelRowHeight, m.ModelsEmpty, metrics.FontSizeS, gfx.WeightRegular, pal.muted)
 		} else {
-			page.rowOf(46).PadX(18).Gap(10).Children(func() {
+			search := page.rowOf(46).PadX(18).Gap(10)
+			page.matchAnchor(m.ModelSearchPH, search, 0)
+			search.Children(func() {
 				state.declareAIModelSearchField()
 			})
 			if query := state.aiModelSearchQuery(); query != cfg.modelSearchLast {
@@ -500,44 +654,10 @@ func (state *State) paintAIModels(page *settingsPage) {
 				cfg.modelsExpanded = false
 			}
 
-			totalCnt, enabledCnt := state.aiModelCounts(provider.ID)
-			filterName := func(filter aiModelFilter) string {
-				switch filter {
-				case aiModelFilterEnabled:
-					return fmt.Sprintf("%s (%d)", m.ModelFilterEnabled, enabledCnt)
-				case aiModelFilterInUse:
-					return m.ModelDefault
-				default:
-					return fmt.Sprintf("%s (%d)", m.ModelFilterAll, totalCnt)
-				}
-			}
-			sortName := func(s aiModelSort) string {
-				switch s {
-				case aiModelSortLatencyAsc:
-					return m.ModelSortLatencyAsc
-				case aiModelSortLatencyDesc:
-					return m.ModelSortLatencyDesc
-				case aiModelSortNameAsc:
-					return m.ModelSortNameAsc
-				default:
-					return m.ModelSortDefault
-				}
-			}
-
-			// Both controls keep the room their labels need. The sort select's natural
-			// width is its widest value plus the select's own chrome. When the two do
-			// not fit on one row they stack, instead of one squeezing the other.
-			const filterSortGap, sortLabelGap = 12, 6
+			filterName, sortName := state.aiModelFilterName(provider.ID), state.aiModelSortName()
 			filterChoices, sortChoices := aiModelFilterChoices[:], aiModelSortChoices[:]
-			availWidth := max(page.width-36, 0)
-			filterWidth := min(settingsChoiceWidth(page, filterChoices, filterName), availWidth)
-			canvas := page.canvas()
-			var widestSort float32
-			for _, s := range sortChoices {
-				widestSort = max(widestSort, canvas.TextWidthWeight(sortName(s), metrics.FontSizeM, gfx.WeightRegular))
-			}
-			sortLabelWidth := canvas.TextWidthWeight(m.ModelSortLabel, metrics.FontSizeM, gfx.WeightRegular)
-			sortWidth := min(widestSort+style.SelectDefaultWidth(metrics), max(availWidth-sortLabelWidth-sortLabelGap, 0))
+			filterWidth, sortWidth, stacked := state.aiModelControlsLayout(page, provider.ID)
+			state.ai.cfg.modelsStacked = stacked
 
 			declareFilter := func() {
 				choice := ui.Choice(&cfg.modelFilter, filterChoices, filterName).Width(filterWidth)
@@ -547,7 +667,7 @@ func (state *State) paintAIModels(page *settingsPage) {
 				}
 			}
 			declareSort := func() {
-				ui.Row().Gap(sortLabelGap).Items(ui.Center).Children(func() {
+				ui.Row().Gap(aiModelSortLabelGap).Items(ui.Center).Children(func() {
 					ui.Text(m.ModelSortLabel).FontSize(metrics.FontSizeM).Color(pal.muted).Shrink(0).
 						LabelFor(hitAISetModelSort)
 					sortSel := ui.Select(&cfg.modelSort, sortChoices, sortName, ui.WithID(hitAISetModelSort)).
@@ -557,17 +677,25 @@ func (state *State) paintAIModels(page *settingsPage) {
 					}
 				})
 			}
-			if filterWidth+filterSortGap+sortLabelWidth+sortLabelGap+sortWidth <= availWidth {
-				page.rowOf(46).PadX(18).Gap(10).Children(func() {
-					ui.Row().Grow(1).Gap(filterSortGap).Items(ui.Center).Children(func() {
+			if !stacked {
+				row := page.rowOf(46).PadX(18).Gap(10)
+				page.matchAnchor(m.ModelSortLabel, row, 0)
+				row.Children(func() {
+					ui.Row().Grow(1).Gap(aiModelFilterSortGap).Items(ui.Center).Children(func() {
 						declareFilter()
 						ui.Spacer()
 						declareSort()
 					})
 				})
 			} else {
-				page.rowOf(46).PadX(18).Gap(10).Children(declareFilter)
-				page.rowOf(46).PadX(18).Gap(10).Children(declareSort)
+				// Stacked, each row is found by what it holds: the filter by its
+				// choices, the sort by its name.
+				filter := page.rowOf(46).PadX(18).Gap(10)
+				page.matchAnchor(settingsModelFilterAnchor, filter, 0)
+				filter.Children(declareFilter)
+				sort := page.rowOf(46).PadX(18).Gap(10)
+				page.matchAnchor(m.ModelSortLabel, sort, 0)
+				sort.Children(declareSort)
 			}
 		}
 		filteredModels := state.aiFilteredModels(provider.ID)
@@ -702,17 +830,95 @@ func (state *State) paintAIModels(page *settingsPage) {
 			if cfg.modelsExpanded {
 				label, glyph = m.ModelCollapse, iconChevronUp
 			}
-			page.rowOf(aiModelExpandRowHeight).PadX(18).Center().Children(func() {
+			expand := page.rowOf(aiModelExpandRowHeight).PadX(18).Center()
+			page.matchAnchor(label, expand, 0)
+			expand.Children(func() {
 				page.button(hitAISetModelsExpand, label, aiButtonOutline, false).Icon(lucideIcons[glyph])
 			})
 		}
 
 		// A model can be added by name, for providers that do not list theirs.
-		page.rowOf(aiAddRowHeight).PadX(18).Gap(10).Children(func() {
+		add := page.rowOf(aiAddRowHeight).PadX(18).Gap(10)
+		page.matchAnchor(m.ModelAdd, add, 0)
+		add.Children(func() {
 			state.declareAIModelField()
 			page.button(hitAISetModelAdd, m.ModelAdd, aiButtonOutline, false)
 		})
 	})
+}
+
+// The gaps of the models' filter and sort: between the two, and between the
+// sort's label and its select.
+const aiModelFilterSortGap, aiModelSortLabelGap = 12, 6
+
+// aiModelFilterName names a models filter choice, with the counts of the
+// provider's models the model search leaves.
+func (state *State) aiModelFilterName(providerID string) func(aiModelFilter) string {
+	m := state.messages.AISettings
+	total, enabled := state.aiModelCounts(providerID)
+	return func(filter aiModelFilter) string {
+		switch filter {
+		case aiModelFilterEnabled:
+			return fmt.Sprintf("%s (%d)", m.ModelFilterEnabled, enabled)
+		case aiModelFilterInUse:
+			return m.ModelDefault
+		default:
+			return fmt.Sprintf("%s (%d)", m.ModelFilterAll, total)
+		}
+	}
+}
+
+// aiModelSortName names a models sort choice.
+func (state *State) aiModelSortName() func(aiModelSort) string {
+	m := state.messages.AISettings
+	return func(s aiModelSort) string {
+		switch s {
+		case aiModelSortLatencyAsc:
+			return m.ModelSortLatencyAsc
+		case aiModelSortLatencyDesc:
+			return m.ModelSortLatencyDesc
+		case aiModelSortNameAsc:
+			return m.ModelSortNameAsc
+		default:
+			return m.ModelSortDefault
+		}
+	}
+}
+
+// aiModelControlsLayout is the width of the models' filter and sort on a page
+// this wide, and whether the two stack on rows of their own. Both controls
+// keep the room their labels need: the sort select's natural width is its
+// widest value plus the select's own chrome, and when the two do not fit on
+// one row they stack, instead of one squeezing the other.
+func (state *State) aiModelControlsLayout(page *settingsPage, providerID string) (filterWidth, sortWidth float32, stacked bool) {
+	m := state.messages.AISettings
+	sortName := state.aiModelSortName()
+	availWidth := max(page.width-36, 0)
+	filterWidth = min(settingsChoiceWidth(page, aiModelFilterChoices[:], state.aiModelFilterName(providerID)), availWidth)
+	canvas := page.canvas()
+	var widestSort float32
+	for _, s := range aiModelSortChoices {
+		widestSort = max(widestSort, canvas.TextWidthWeight(sortName(s), metrics.FontSizeM, gfx.WeightRegular))
+	}
+	sortLabelWidth := canvas.TextWidthWeight(m.ModelSortLabel, metrics.FontSizeM, gfx.WeightRegular)
+	sortWidth = min(widestSort+style.SelectDefaultWidth(metrics), max(availWidth-sortLabelWidth-aiModelSortLabelGap, 0))
+	stacked = filterWidth+aiModelFilterSortGap+sortLabelWidth+aiModelSortLabelGap+sortWidth > availWidth
+	return filterWidth, sortWidth, stacked
+}
+
+// noteAIModelsStacked records, on every paint of Settings, whether the
+// selected provider's models filter and sort stack at this page's width: the
+// search's index tells the stacked rows apart, and is built while another
+// category shows.
+func (state *State) noteAIModelsStacked(page *settingsPage) {
+	provider, ok := state.aiSelectedProvider()
+	if !ok || state.ai.storeErr != nil {
+		return
+	}
+	if total, _ := state.aiModelsOf(provider.ID); total == 0 {
+		return
+	}
+	_, _, state.ai.cfg.modelsStacked = state.aiModelControlsLayout(page, provider.ID)
 }
 
 // bindAIInputFields binds the page's handles to the editors the application
@@ -728,9 +934,13 @@ func (state *State) bindAIInputFields() {
 	cfg.modelInput.Restrict(modelNameRune, 200)
 	cfg.stepsInput.Restrict(decimalDigit, 3)
 	cfg.mcpPortInput.Restrict(decimalDigit, 5)
+	cfg.mcpListenHostInput.Restrict(printableLine, 64)
+	cfg.agentCmdInput.Restrict(printableLine, 4096)
 	cfg.modelSearchField.Bind(&cfg.modelSearch)
 	cfg.modelField.Bind(&cfg.modelInput)
 	cfg.mcpPortField.Bind(&cfg.mcpPortInput)
+	cfg.mcpListenHostField.Bind(&cfg.mcpListenHostInput)
+	cfg.agentCmdField.Bind(&cfg.agentCmdInput)
 	// Seed the count before binding, so the first paint shows the stored value
 	// instead of reporting the seed as an edit. An edit already open (a press
 	// before the first paint) keeps what it selected.
@@ -814,10 +1024,72 @@ func (state *State) declareAIMCPPortField() ui.Box {
 		Size(96, 32)
 }
 
+func (state *State) declareAIMCPListenHostField() ui.Box {
+	cfg := &state.ai.cfg
+	state.bindAIInputFields()
+	if !cfg.mcpListenHostEditing {
+		stored := state.ai.settings.mcpListenHost
+		if cfg.mcpListenHostInput.String() != stored {
+			cfg.mcpListenHostInput.SetSelection(text.Range{Start: 0, End: cfg.mcpListenHostInput.RuneCount()})
+			cfg.mcpListenHostInput.Insert(stored)
+		}
+	}
+	m := state.messages.AISettings
+	return ui.TextField(&cfg.mcpListenHostField, defaultForwardBindAddress, m.MCPListenHost, ui.WithID(hitAISetMCPListenHost)).
+		Size(160, 32)
+}
+
+func (state *State) aiMCPListenHostExposed() bool {
+	host := state.ai.settings.mcpListenHost
+	if state.ai.cfg.mcpListenHostEditing {
+		host = strings.TrimSpace(state.ai.cfg.mcpListenHostInput.String())
+	}
+	return mcpListenHostExposed(host)
+}
+
+func (state *State) aiMCPListenHostWarning() string {
+	host := state.ai.settings.mcpListenHost
+	if state.ai.cfg.mcpListenHostEditing {
+		host = strings.TrimSpace(state.ai.cfg.mcpListenHostInput.String())
+	}
+	if !mcpListenHostExposed(host) {
+		return ""
+	}
+	m := state.messages.AISettings
+	parts := []string{m.MCPListenHostWarning}
+	if ip := net.ParseIP(mcpEffectiveListenHost(host)); ip != nil && !ip.IsUnspecified() {
+		parts = append(parts, m.MCPListenHostSpecificIPNote)
+	}
+	if !state.ai.cfg.mcpListenHostEditing && state.aiMCPReady() {
+		if remoteURL := state.aiMCPRemoteURL(); remoteURL != "" {
+			parts = append(parts, fmt.Sprintf(m.MCPListenHostRemoteURLFmt, remoteURL))
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 func (state *State) paintAIBehaviour(page *settingsPage) {
+	m := state.messages.AISettings
+	settings := &state.ai.settings
+	page.group(state.messages.SettingsSecChat, func() {
+		lines := settings.contextLines
+		settingsChoiceRow(page, m.ContextLines, m.ContextLinesDesc, &lines, aiContextChoices[:], state.aiContextLabel,
+			func() { state.aiPut("ai.context_lines", strconv.Itoa(lines)) }, nil)
+		text := settings.maxTextBytes >> 20
+		settingsChoiceRow(page, m.AttachmentTextLimit, m.AttachmentTextLimitDesc, &text, aiTextLimitChoices[:], aiTextLimitLabel,
+			func() { state.aiPut("ai.attachment_text_mib", strconv.Itoa(text)) }, nil)
+		// The send key is a plain select over the two keys: it changes how the
+		// message box reads Enter, not what the assistant does.
+		sendKey := settings.sendKey
+		settingsSelectRow(page, m.SendKey, "", &sendKey, settingsAISendKeyChoices[:], state.settingsAISendKeyLabel, nil,
+			func() { state.aiPut("ai.send_key", sendKey.String()) })
+	})
+}
+
+// paintAIHistory is the group of the saved conversations.
+func (state *State) paintAIHistory(page *settingsPage) {
 	pal, m := state.pal, state.messages.AISettings
 	settings := &state.ai.settings
-
 	description, color := m.ClearHistoryDesc, pal.muted
 	switch {
 	case state.ai.run != nil:
@@ -825,7 +1097,20 @@ func (state *State) paintAIBehaviour(page *settingsPage) {
 	case state.ai.cfg.clearedDone:
 		description, color = m.ClearHistoryDone, pal.success
 	}
-	page.group(m.BehaviourTitle, func() {
+	page.group(state.messages.SettingsSecHistory, func() {
+		page.aiFrame(settingsRowHeight, m.History, m.HistoryDesc, pal.muted, func() { page.switchSlot(hitAISetHistory, settings.keepHistory, false, m.History) })
+		page.aiFrame(settingsRowHeight, m.ClearHistory, description, color, func() {
+			page.button(hitAISetClearHistory, m.ClearHistory, aiButtonDanger, state.ai.run != nil)
+		})
+	})
+}
+
+// paintAISafety is AI › Permissions & safety: what the assistant may run on
+// its own, and what it is not shown.
+func (state *State) paintAISafety(page *settingsPage) {
+	pal, m := state.pal, state.messages.AISettings
+	settings := &state.ai.settings
+	page.group(state.messages.SettingsSecRun, func() {
 		risk := settings.autoUpTo
 		settingsChoiceRow(page, m.AutoRun, m.AutoRunDesc, &risk, aiRiskChoices[:], state.aiRiskLabel,
 			func() { state.aiPut("ai.auto_up_to", aiRiskSetting(risk)) }, nil)
@@ -837,28 +1122,17 @@ func (state *State) paintAIBehaviour(page *settingsPage) {
 				page.button(hitAISetStepsPlus, "+", aiButtonOutline, steps >= aiStepsMax)
 			})
 		})
-		lines := settings.contextLines
 		state.paintAITargetLimit(page)
-		settingsChoiceRow(page, m.ContextLines, m.ContextLinesDesc, &lines, aiContextChoices[:], state.aiContextLabel,
-			func() { state.aiPut("ai.context_lines", strconv.Itoa(lines)) }, nil)
-		text := settings.maxTextBytes >> 20
-		settingsChoiceRow(page, m.AttachmentTextLimit, m.AttachmentTextLimitDesc, &text, aiTextLimitChoices[:], aiTextLimitLabel,
-			func() { state.aiPut("ai.attachment_text_mib", strconv.Itoa(text)) }, nil)
-		// The send key is a plain select over the two keys: it changes how the
-		// message box reads Enter, not what the assistant does.
-		sendKey := settings.sendKey
-		settingsSelectRow(page, m.SendKey, "", &sendKey, settingsAISendKeyChoices[:], state.settingsAISendKeyLabel, nil,
-			func() { state.aiPut("ai.send_key", sendKey.String()) })
-		page.aiFrameFor(hitAISetRedact, settingsRowHeight, m.Redact, m.RedactDesc, pal.muted, func() { page.switchSlot(hitAISetRedact, settings.redact, false, m.Redact) })
-		page.aiFrameFor(hitAISetHistory, settingsRowHeight, m.History, m.HistoryDesc, pal.muted, func() { page.switchSlot(hitAISetHistory, settings.keepHistory, false, m.History) })
-		page.aiFrame(settingsRowHeight, m.ClearHistory, description, color, func() {
-			page.button(hitAISetClearHistory, m.ClearHistory, aiButtonDanger, state.ai.run != nil)
-		})
+	})
+	page.group(state.messages.SettingsSecPrivacy, func() {
+		page.aiFrame(settingsRowHeight, m.Redact, m.RedactDesc, pal.muted, func() { page.switchSlot(hitAISetRedact, settings.redact, false, m.Redact) })
 	})
 }
 
+// paintAIMCP is the MCP page in the order a reader sets external access up:
+// whether it is on, how a client connects, what it may do, what it may reach
+// without Motty open, the HTTP service's details and the agents' activity.
 func (state *State) paintAIMCP(page *settingsPage) {
-
 	pal, m := state.pal, state.messages.AISettings
 	settings := &state.ai.settings
 
@@ -867,37 +1141,119 @@ func (state *State) paintAIMCP(page *settingsPage) {
 		endpoint = m.MCPNotRunning
 		if url := state.aiMCPURL(); url != "" {
 			endpoint = url
+		} else if remoteURL := state.aiMCPRemoteURL(); remoteURL != "" {
+			endpoint = remoteURL
 		}
 	}
-	ready := state.aiMCPReady()
-	description, color := m.MCPTokenDesc, pal.muted
-	if state.ai.cfg.tokenReset {
-		description, color = m.MCPResetDone, pal.success
+	endpointColor := pal.muted
+	if settings.mcpEnabled && state.ai.mcpError != "" {
+		endpoint = fmt.Sprintf(m.MCPListenFailedFmt, state.ai.mcpError)
+		endpointColor = pal.danger
 	}
+	ready := state.aiMCPReady()
+	localReady := state.aiMCPLocalReady()
+
+	// The switch is the HTTP service's, and says what it is doing now: off,
+	// running at its address, or why it could not start. The standalone server
+	// a client starts needs no switch here. The status takes the lines it needs.
 	page.group(m.MCPHTTPTitle, func() {
-		ui.Column().Pad(18).Children(func() {
-			ui.Wrap(m.MCPHTTPDescription).FontSize(metrics.FontSizeS).LineHeight(18).Color(pal.muted)
-		})
-		page.aiFrameFor(hitAISetMCPEnabled, settingsRowHeight, m.MCPEnable, m.MCPEnableDesc, pal.muted, func() {
+		status := m.MCPOff
+		if settings.mcpEnabled {
+			status = endpoint
+			if ready {
+				status = fmt.Sprintf(m.MCPRunningFmt, endpoint)
+			}
+		}
+		page.mcpFrame(m.MCPEnable, m.MCPEnableDesc+"\n"+status, endpointColor, func() {
 			page.switchSlot(hitAISetMCPEnabled, settings.mcpEnabled, false, m.MCPEnable)
 		})
-		page.mcpFrame(m.MCPPort, m.MCPPortDesc, pal.muted, func() {
-			state.declareAIMCPPortField()
+	})
+
+	// One client configuration at a time: through the running Motty's HTTP
+	// service, or a server the client starts itself.
+	page.group(m.MCPSecConnect, func() {
+		via := &state.ai.cfg.mcpVia
+		// The long names fit a wide page; a narrow one says only HTTP and stdio.
+		state.mcpViaShort = page.width < 640
+		// Which configuration is shown is a view of this page, not a setting.
+		// What each way means takes as many lines as it needs, under the
+		// choice, rather than the two a row's description is cut to.
+		settingsChoiceRow(page, m.MCPSecConnectVia, "", via, mcpViaChoices[:], state.mcpViaLabel, func() {}, nil)
+		ui.Column().FillWidth().PadSides(0, 18, 12, 18).Children(func() {
+			ui.Wrap(state.mcpViaDescription(*via)).FontSize(metrics.FontSizeS).Color(pal.muted)
 		})
+		if *via == mcpViaStdio {
+			page.mcpFrame(m.AgentCommandPath, m.AgentCommandPathDesc, pal.muted, func() {
+				state.declareAIAgentCommandField()
+			})
+			page.separator()
+			state.paintMCPConfigBlock(page, aiMCPConfigView{
+				title: m.MCPConfig, description: m.AgentConfigDesc,
+				client: &state.ai.cfg.agentClient, agent: true,
+				copyID: hitAISetAgentCopy, ready: true,
+				preview: state.aiAgentPreview(),
+				lines:   &state.ai.cfg.agentPreviewLines,
+			})
+			return
+		}
+		configStatus := endpoint
+		if ready && !localReady {
+			configStatus = m.MCPListenHostSpecificIPNote
+		}
+		state.paintAIMCPConfig(page, configStatus, localReady)
+	})
+
+	// The two ways in have their own permissions, side by side so neither is
+	// taken for the other.
+	page.group(m.MCPSecPermissions, func() {
 		mode := settings.mcpMode
 		settingsChoiceRow(page, m.MCPMode, m.MCPModeDesc, &mode, aiMCPModeChoices[:], state.aiMCPModeLabel,
 			func() { state.applyAIMCPMode(mode) }, nil)
 		if settings.mcpMode == gate.ModeAllowAll {
 			page.mcpAccessWarning(m.MCPAllowAllWarning)
 		}
-		endpointColor := pal.muted
-		if settings.mcpEnabled && state.ai.mcpError != "" {
-			endpoint = fmt.Sprintf(m.MCPListenFailedFmt, state.ai.mcpError)
-			endpointColor = pal.danger
+		agentMode := settings.agentMode
+		settingsChoiceRow(page, m.AgentMode, m.AgentModeDesc, &agentMode, aiAgentModeChoices[:], state.aiAgentModeLabel,
+			func() { state.applyAIAgentMode(agentMode) }, nil)
+		if settings.agentMode == gate.ModeAllowAll {
+			page.mcpAccessWarning(m.AgentAllowAllWarning)
 		}
-		page.mcpFrame(m.MCPEndpoint, endpoint, endpointColor, func() {
-			page.mcpCopyButton(hitAISetMCPCopyURL, m.MCPCopyURL, !ready)
+		page.mcpHostTerminals(ready)
+	})
+
+	page.group(m.MCPSecScope, func() {
+		choices := agentHostModeChoices[:]
+		controlWidth := max(min(float32(300), max(float32(190), page.width*0.40)), settingsChoiceWidth(page, choices, state.agentHostModeLabel))
+		controlWidth = min(controlWidth, max(page.width-60, 0))
+		page.mcpAgentHostsFrame(controlWidth)
+		state.paintAgentTransferRoots(page)
+	})
+
+	page.group(m.MCPSecService, func() {
+		listenHostDescription, listenHostColor := m.MCPListenHostDesc, pal.muted
+		if state.ai.cfg.mcpListenHostError {
+			listenHostDescription, listenHostColor = m.MCPListenHostInvalidRow, pal.danger
+		}
+		page.mcpFrame(m.MCPListenHost, listenHostDescription, listenHostColor, func() {
+			state.declareAIMCPListenHostField()
 		})
+		if warning := state.aiMCPListenHostWarning(); warning != "" {
+			page.mcpAccessWarning(warning)
+		}
+		portDescription, portColor := m.MCPPortDesc, pal.muted
+		if state.ai.cfg.mcpPortError {
+			portDescription, portColor = m.MCPPortInvalidRow, pal.danger
+		}
+		page.mcpFrame(m.MCPPort, portDescription, portColor, func() {
+			state.declareAIMCPPortField()
+		})
+		page.mcpFrame(m.MCPEndpoint, endpoint, endpointColor, func() {
+			page.mcpCopyButton(hitAISetMCPCopyURL, m.MCPCopyURL, !localReady)
+		})
+		description, color := m.MCPTokenDesc, pal.muted
+		if state.ai.cfg.tokenReset {
+			description, color = m.MCPResetDone, pal.success
+		}
 		page.mcpFrame(m.MCPToken, description, color, func() {
 			// The two token actions do not fit side by side in a narrow page.
 			if page.width < 500 {
@@ -912,14 +1268,15 @@ func (state *State) paintAIMCP(page *settingsPage) {
 				page.button(hitAISetMCPReset, m.MCPReset, aiButtonOutline, false)
 			})
 		})
-		state.paintAIMCPConfig(page, endpoint, ready)
+		state.paintDesktopMCPTransferRoot(page)
 	})
-	state.paintAIAgents(page)
+
+	state.paintAIAgentActivity(page)
 }
 
 func (page *settingsPage) mcpAccessWarning(message string) {
 	ui.Column().PadSides(0, 18, 12, 18).Children(func() {
-		ui.Wrap(message).FontSize(metrics.FontSizeS).LineHeight(18).Color(page.state.pal.danger)
+		ui.Wrap(message).FontSize(metrics.FontSizeS).Color(page.state.pal.danger)
 	})
 }
 
@@ -936,7 +1293,7 @@ func (state *State) declareAIDialogs() {
 		state.declareAICLILogin()
 	case aiDialogProvider:
 		state.declareAIProviderFormDialog()
-	case aiDialogDelete, aiDialogClear, aiDialogMCPAllowAll, aiDialogAgentAllowAll:
+	case aiDialogDelete, aiDialogClear, aiDialogCLIConfirm, aiDialogMCPAllowAll, aiDialogAgentAllowAll:
 		title, body, action := state.aiConfirmTexts()
 		state.declareAIConfirm(title, body, action)
 	case aiDialogImport:
@@ -958,6 +1315,8 @@ func (state *State) aiConfirmTexts() (title, body, action string) {
 		return m.DeleteTitle, fmt.Sprintf(m.DeleteBodyFmt, provider.Name), m.DeleteConfirm
 	case aiDialogClear:
 		return m.ClearTitle, m.ClearBody, m.ClearConfirm
+	case aiDialogCLIConfirm:
+		return m.CLIAuthReplaceTitle, m.CLIAuthReplaceBody, m.CLIAuthReplaceConfirm
 	case aiDialogMCPAllowAll:
 		body := m.MCPAllowAllBody
 		if cfg.notice != "" {
@@ -1093,7 +1452,7 @@ func (state *State) declareAIReasoningBody(height float32) {
 				cfg.reasoningMode = mode
 			}
 		})
-		ui.Text(state.aiReasoningModeDescription(cfg.reasoningMode)).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(18)
+		ui.Text(state.aiReasoningModeDescription(cfg.reasoningMode)).FontSize(metrics.FontSizeS).Color(pal.muted)
 		if cfg.reasoningMode != 1 {
 			return
 		}
@@ -1104,7 +1463,7 @@ func (state *State) declareAIReasoningBody(height float32) {
 				cfg.reasoningPreset = preset
 			}
 		})
-		ui.Text(state.aiReasoningPresetDescription(cfg.reasoningPreset)).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(18)
+		ui.Text(state.aiReasoningPresetDescription(cfg.reasoningPreset)).FontSize(metrics.FontSizeS).Color(pal.muted)
 	})
 }
 

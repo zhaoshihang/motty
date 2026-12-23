@@ -9,6 +9,7 @@ import (
 
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
+	"github.com/vivaui/viva/text/pinyin"
 	"github.com/vivaui/viva/ui"
 
 	"motty/internal/fuzzy"
@@ -23,6 +24,8 @@ var (
 	hitCommandPaletteDismiss = tree.ID(commandPaletteHits, "command-palette-dismiss")
 	hitCommandPaletteClose   = tree.ID(commandPaletteHits, "command-palette-close")
 	hitCommandPaletteSearch  = tree.ID(commandPaletteHits, "command-palette-search")
+	hitCommandPaletteSFTP    = tree.ID(commandPaletteHits, "command-palette-sftp")
+	hitSnippetPickerAdd      = tree.ID(commandPaletteHits, "snippet-picker-add")
 	hitCommandPaletteItems   = tree.Sub(commandPaletteHits, tree.Name("command-palette-items"))
 	// The group headings of the new-tab picker are places too: the pointer over
 	// one shows no choice lit, and a press on one chooses nothing.
@@ -30,18 +33,29 @@ var (
 )
 
 type commandPaletteEntry struct {
-	label   string
-	primary string // original-case primary name ranked ahead of prefixes, groups and commands
-	recency string
-	hint    string
-	detail  string // shown after the label, muted (a host's address)
-	command string // snippet command text searched alongside label and detail
-	search  string
-	target  gfx.ID
+	label          string
+	accessibleName string // accessible name when the visible label alone is ambiguous
+	primary        string // original-case primary name ranked ahead of prefixes, groups and commands
+	recency        string
+	recencyHint    string
+	hostGroup      string // shown beside the name when a search hides the group headings
+	hostHint       string // tags and notes, with the login time in recent order
+	hostColor      string // saved host's color in the new-tab picker
+	detail         string // shown after the label, muted (a host's address)
+	command        string // snippet command text searched alongside label and detail
+	// pinyin is the snippet name searched by its pinyin initials or syllables,
+	// as the connect picker searches host names; empty for every other row.
+	pinyin string
+	search string
+	target gfx.ID
 	// searchOnly rows answer the search without appearing in the unfiltered
 	// list. The shells behind the Local Terminal row use this: one line until
 	// the user expands it, but typing "bash" still finds the shell.
 	searchOnly bool
+	// groupFolded rows are inside a closed host group of the new-tab picker's
+	// tree. The search still finds them, but the unfiltered list leaves them
+	// out even when the Local Terminal row's shells are expanded.
+	groupFolded bool
 	// header marks a group of the new-tab picker, not a choice in it. Putting
 	// the cursor on one shows nothing selected, and the keyboard steps over it.
 	header bool
@@ -59,6 +73,9 @@ type commandPaletteEntry struct {
 	// newHost marks the fallback row a typed target added: choosing it opens the
 	// New Host form on that target instead of running a command.
 	newHost bool
+	// quickConnect marks a temporary connection candidate appended by the
+	// connect picker, carrying the parsed destination and protocol.
+	quickConnect *connection
 }
 
 // folds reports whether the entry is a header that opens and closes a group.
@@ -92,11 +109,20 @@ type commandPalette struct {
 	listRect    gfx.Rect
 	// connect makes the list a picker of where a new tab connects, instead of
 	// the palette of commands.
-	connect bool
+	connect    bool
+	workspaces bool
+	// switchSession is the session the connect picker chooses a replacement
+	// for (see switch_connection.go); zero is the picker of a new tab.
+	switchSession uint32
 	// localShells expands the Local Terminal row into the shells this computer
 	// can run, inside the same searchable new-tab list. It is opened from the
 	// saved preference and written back through setLocalShellsExpanded.
 	localShells bool
+	// connectExpanded are the host groups the new-tab picker's tree shows open,
+	// by fold key. It starts empty, so every group begins closed at startup, and
+	// the user's later folds are kept for the rest of the run. It belongs to the
+	// picker, not to the hosts page's own folds.
+	connectExpanded map[string]bool
 	// snippets makes the list a picker of the saved snippets to send to the
 	// active terminal, opened from the terminal toolbar.
 	snippets bool
@@ -131,7 +157,9 @@ type commandPalette struct {
 }
 
 func (state *State) openCommandPalette() {
-	state.commandPalette.connect, state.commandPalette.snippets, state.commandPalette.localShells = false, false, false
+	state.commandPalette.connect, state.commandPalette.snippets, state.commandPalette.workspaces, state.commandPalette.localShells = false, false, false, false
+	state.commandPalette.sort = connectSortDefault
+	state.commandPalette.switchSession = 0
 	state.modal = modalCommandPalette
 	state.commandPalette.search = text.Editor{}
 	state.commandPalette.query = ""
@@ -149,7 +177,9 @@ func (state *State) closeCommandPalette() {
 	if state.snippetMenu.fromPicker {
 		state.snippetMenu.open = false
 	}
-	state.commandPalette.connect, state.commandPalette.snippets, state.commandPalette.localShells = false, false, false
+	state.commandPalette.connect, state.commandPalette.snippets, state.commandPalette.workspaces, state.commandPalette.localShells = false, false, false, false
+	state.commandPalette.sort = connectSortDefault
+	state.commandPalette.switchSession = 0
 	state.modal = modalNone
 	state.commandPalette.search = text.Editor{}
 	state.commandPalette.query = ""
@@ -208,6 +238,9 @@ func (state *State) rebuildCommandPalette() {
 			palette.add(messages.SettingsInterfaceTerminalOnlyOff, hitTerminalOnlyToggle)
 		}
 	}
+	if state.sftpManagersAvailable() {
+		palette.add(messages.SFTPWindow.Title, hitCommandPaletteSFTP)
+	}
 	state.devAddPaletteCommands(palette)
 	if state.options.NewWindow != nil {
 		palette.add(messages.NewWindow, hitNewWindow)
@@ -220,7 +253,9 @@ func (state *State) rebuildCommandPalette() {
 		palette.add(messages.NewHost, hitAddHost)
 		palette.add(messages.NewGroup, hitNewHostGroup)
 		palette.add(messages.SSHConfigImport, hitImportSSHConfig)
-		palette.add(messages.Tools.ImportSessions, hitImportSessions)
+		if !browserPlatform() {
+			palette.add(messages.Tools.ImportSessions, hitImportSessions)
+		}
 		for _, host := range state.hosts {
 			palette.addDetailed(messages.Connect+" · "+host.Label, state.sessionAddress(host), hitConnectPickList.At(int(host.ID)))
 			entry := &palette.entries[len(palette.entries)-1]
@@ -228,13 +263,11 @@ func (state *State) rebuildCommandPalette() {
 			entry.searchOnly = true
 		}
 	}
-	if state.deck.ActiveWorkspace() != 0 {
-		if full {
-			palette.add(messages.HostsPanel.Toggle, hitHostsPanel)
-		}
-		if !state.elevated {
-			palette.add(messages.AIPanel.Toggle, hitAIToggle)
-		}
+	if state.hostsPanelRevealable() && full {
+		palette.add(messages.HostsPanel.Toggle, hitHostsPanel)
+	}
+	if state.deck.ActiveWorkspace() != 0 && !state.elevated {
+		palette.add(messages.AIPanel.Toggle, hitAIToggle)
 	}
 	if _, ok := state.sessionByIDPointer(state.activeSessionID); ok {
 		palette.add(messages.PanePrevious, hitPanePrevious)
@@ -285,6 +318,7 @@ func (state *State) rebuildCommandPalette() {
 			palette.addDetailed(fmt.Sprintf(messages.Tools.SnippetPaletteFmt, entry.Name), snippetDetail(&entry), hitSnippetSendList.At(index))
 			last := &palette.entries[len(palette.entries)-1]
 			last.primary = entry.Name
+			last.pinyin = entry.Name
 			last.setCommand(entry.Command)
 		}
 	}
@@ -314,15 +348,6 @@ func (entry *commandPaletteEntry) setCommand(command string) {
 	if command != "" {
 		entry.search += " " + strings.ToLower(command)
 	}
-}
-
-// addCandidate adds a row of the new-tab picker, keeping whether a search is
-// the only way it reaches the list.
-func (palette *commandPalette) addCandidate(item connectPickerCandidate) {
-	palette.entries = append(palette.entries, commandPaletteEntry{
-		label: item.label, detail: item.detail, search: strings.ToLower(item.label + " " + item.detail),
-		target: item.target, searchOnly: item.searchOnly,
-	})
 }
 
 // addHeader names a group in the new-tab picker: a row to read, not to choose.
@@ -404,7 +429,26 @@ func scorePaletteEntry(index int, entry *commandPaletteEntry, compiled fuzzy.Que
 	if wordHit {
 		return commandPaletteMatch{index: index, tier: paletteMatchExtra, score: 0, length: len(entry.search)}, true
 	}
+	if entry.pinyin != "" && matchesPinyinWords(entry.pinyin, words) {
+		return commandPaletteMatch{index: index, tier: paletteMatchPrimary, score: 0, length: len(primary)}, true
+	}
 	return commandPaletteMatch{}, false
+}
+
+// matchesPinyinWords reports whether every keyword spells the name in pinyin,
+// the way the connect picker searches hosts, so "gj" finds 关机. A keyword that
+// is not lower-case Latin letters or digits is left to the text search; words
+// arrive lowercased from the palette query.
+func matchesPinyinWords(name string, words []string) bool {
+	if len(words) == 0 {
+		return false
+	}
+	for _, word := range words {
+		if !pinyinKeyword(word) || !pinyin.Match(name, word) {
+			return false
+		}
+	}
+	return true
 }
 
 func (state *State) refreshCommandPalette() {
@@ -414,7 +458,7 @@ func (state *State) refreshCommandPalette() {
 		return
 	}
 	palette.dropFallback()
-	if palette.connect && palette.sort == connectSortRecent {
+	if palette.connect && state.connectPickerTab() == connectSortRecent {
 		state.rebuildRecentConnectPicker(rawQuery)
 		return
 	}
@@ -437,14 +481,16 @@ func (state *State) refreshCommandPalette() {
 	for index := range palette.entries {
 		entry := &palette.entries[index]
 		if entry.header {
-			// Group names only head the unfiltered list: a search shows what
-			// matches, not the folders the matches came from.
+			// A search shows the group beside each matching host instead.
 			if query == "" {
 				palette.visible = append(palette.visible, index)
 			}
 			continue
 		}
 		if entry.searchOnly && query == "" && !palette.localShells {
+			continue
+		}
+		if entry.groupFolded && query == "" {
 			continue
 		}
 		if query != "" {
@@ -480,6 +526,11 @@ func (state *State) refreshCommandPalette() {
 		for _, match := range palette.matches {
 			palette.visible = append(palette.visible, match.index)
 		}
+	}
+	// In the connect picker (default view), append quick-connect candidates
+	// after filtered matches when the query names a valid target.
+	if rawQuery != "" && palette.connect && state.connectPickerTab() == connectSortDefault && !palette.switching() {
+		state.appendConnectPickerQuickEntries(rawQuery)
 	}
 	// A target the user typed is the last thing the palette offers: when nothing
 	// else answered the search, creating the host it names is the next step.
@@ -532,7 +583,7 @@ func (state *State) newHostFallback(rawQuery string) (commandPaletteEntry, bool)
 			return commandPaletteEntry{}, false
 		}
 	}
-	label := state.messages.NewHost + " " + typed
+	label := state.messages.NewHost + " " + redactLaunchText(typed)
 	return commandPaletteEntry{label: label, primary: label, newHost: true}, true
 }
 
@@ -546,6 +597,12 @@ func (state *State) openNewHostFromTarget(rawQuery string) {
 	}
 	state.closeCommandPalette()
 	state.openHostDialog()
+	state.prefillHostDialogFromConnection(parsed)
+}
+
+// prefillHostDialogFromConnection populates an open New Host dialog from a
+// parsed connection target.
+func (state *State) prefillHostDialogFromConnection(parsed connection) {
 	editor := &state.editor
 	if parsed.protocol != editor.protocol {
 		editor.setProtocol(parsed.protocol)
@@ -557,6 +614,16 @@ func (state *State) openNewHostFromTarget(rawQuery string) {
 	editor.port = text.Editor{}
 	editor.port.Insert(strconv.Itoa(int(parsed.port)))
 	editor.viaSSH = parsed.viaSSH
+	if parsed.alternateShell != "" {
+		editor.alternateShell.Insert(parsed.alternateShell)
+	}
+	if parsed.desktopSize != (desktopSize{}) {
+		editor.resolution = desktopSizeChoice(parsed.desktopSize)
+		editor.resolutionCustom = text.Editor{}
+		if editor.resolution == customDesktopSize {
+			editor.resolutionCustom.Insert(parsed.desktopSize.String())
+		}
+	}
 }
 
 // choiceAt returns the first choice from index and in direction, stepping over
@@ -585,7 +652,7 @@ func (palette *commandPalette) maxScroll() float32 {
 	return max(0, palette.contentHeight()-commandPaletteListHeight)
 }
 
-// follow reveals the selected row only when keyboard navigation asks for it.
+// follow scrolls just enough to reveal the selected row.
 func (palette *commandPalette) follow() {
 	top := float32(palette.selected) * commandPaletteRowStep
 	palette.scroll = min(max(palette.scroll, top+30-commandPaletteListHeight), top)
@@ -626,6 +693,15 @@ func (state *State) clickCommandPalette(id gfx.ID) {
 		// The bar's checkbox is a control of the picker's chrome, not a row of
 		// its searchable list. It switches in place without closing the dialog.
 		state.toggleCommandBarFromPicker()
+		return
+	case hitSnippetPickerAdd:
+		state.closeCommandPalette()
+		state.startInlineSnippetDraft("")
+		return
+	case hitConnectPickAdd:
+		if state.connectPickerAddHostVisible() {
+			state.openHostDialogFromConnectPicker()
+		}
 		return
 	case hitCommandPaletteSearch:
 		return
@@ -674,12 +750,26 @@ func (state *State) executeCommandPalette(visible int) {
 		return
 	}
 	entry := &palette.entries[palette.visible[visible]]
+	if entry.quickConnect != nil {
+		conn := *entry.quickConnect
+		state.closeCommandPalette()
+		state.pendingWorkspace, state.pendingPane = 0, 0
+		state.connectParsedInNewTab(conn)
+		if state.modal == modalNone && state.terminalPage() && state.pendingFocus.IsZero() {
+			state.returnKeyboardToTerminal()
+		}
+		return
+	}
 	if entry.newHost {
 		state.openNewHostFromTarget(palette.rawQuery)
 		return
 	}
 	if entry.folds() {
-		state.foldSnippetGroup(entry.foldKey, !entry.expanded)
+		if palette.connect {
+			state.foldConnectGroup(entry.foldKey, !entry.expanded)
+		} else {
+			state.foldSnippetGroup(entry.foldKey, !entry.expanded)
+		}
 		return
 	} else if entry.checkable {
 		state.toggleSendSession(uint32(item(entry.target)))
@@ -693,7 +783,12 @@ func (state *State) executeCommandPalette(visible int) {
 		state.launchLocalShortcut(entry.label)
 		return
 	}
+	switching, switchSession := palette.switching(), palette.switchSession
 	state.closeCommandPalette()
+	if switching {
+		state.chooseSwitchConnection(switchSession, target)
+		return
+	}
 	// The entry stands for the row rather than being it, so the row's icon stays
 	// still: only a click on the row itself plays its motion.
 	state.click(target, false)
@@ -805,7 +900,25 @@ func (state *State) commandPaletteKey(event gfx.KeyEvent) (gfx.EventResult, bool
 			}
 		}
 	}
-	if inItems && palette.connect && (palette.sort == connectSortDefault || palette.sort == connectSortRecent) && !event.Repeat {
+	if palette.connect && !event.Repeat && row >= 0 && row < len(palette.visible) {
+		if entry := &palette.entries[palette.visible[row]]; entry.folds() && (inItems || inSearch && palette.search.String() == "") {
+			switch event.Key {
+			case gfx.KeyRight:
+				if !entry.expanded {
+					state.foldConnectGroup(entry.foldKey, true)
+					return gfx.EventResult{Handled: true, Repaint: true}, true
+				}
+				return gfx.EventResult{Handled: true}, true
+			case gfx.KeyLeft:
+				if entry.expanded {
+					state.foldConnectGroup(entry.foldKey, false)
+					return gfx.EventResult{Handled: true, Repaint: true}, true
+				}
+				return gfx.EventResult{Handled: true}, true
+			}
+		}
+	}
+	if inItems && palette.connect && (state.connectPickerTab() == connectSortDefault || state.connectPickerTab() == connectSortRecent) && !event.Repeat {
 		toggleShells := func(expand bool) (gfx.EventResult, bool) {
 			if palette.localShells == expand {
 				return gfx.EventResult{}, false
@@ -882,9 +995,6 @@ func (state *State) commandPaletteKey(event gfx.KeyEvent) (gfx.EventResult, bool
 // modalReturnFocus resolves where keyboard focus should land once a command
 // palette action or dismissal finishes.
 func (state *State) modalReturnFocus() gfx.ID {
-	if state.modal == modalHistory {
-		return hitHistorySearch
-	}
 	if state.modal == modalNone && state.terminalPage() {
 		return state.pendingFocus
 	}

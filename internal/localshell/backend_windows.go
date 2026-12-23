@@ -171,7 +171,13 @@ func startWindowsBackend(config Config, program string, environment []string) (b
 	// the pseudo console, which then shows nothing.
 	startup.StartupInfo.Flags |= windows.STARTF_USESTDHANDLES
 
-	commandLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(slices.Concat([]string{program}, config.Args, config.UserArgs)))
+	var line string
+	if isBatchProgram(program) {
+		line = batchCommandLine(commandInterpreter(environment), program, config.Args, config.UserArgs)
+	} else {
+		line = windows.ComposeCommandLine(slices.Concat([]string{program}, config.Args, config.UserArgs))
+	}
+	commandLine, err := windows.UTF16PtrFromString(line)
 	if err != nil {
 		return fail(err)
 	}
@@ -190,6 +196,7 @@ func startWindowsBackend(config Config, program string, environment []string) (b
 		"COLORTERM=truecolor",
 		"TERM_PROGRAM=" + buildinfo.TerminalProgram,
 		"TERM_PROGRAM_VERSION=" + buildinfo.Version,
+		"FORCE_HYPERLINK=1",
 	}, config.Env...) {
 		key, _, _ := strings.Cut(entry, "=")
 		// Windows environment names are case-insensitive. An overridden PROMPT

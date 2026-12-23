@@ -14,6 +14,62 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// EndpointVerifier is optionally implemented by a Remote whose underlying
+// endpoint may change behind the connection (for example, an SSH bastion shell
+// selecting an asset after this subsystem opened).
+type EndpointVerifier interface {
+	NeedsReverify(atInitialHome bool) bool
+	EndpointIdentity() string
+}
+
+// WithEndpoint attaches verifier to r when supported so callers can query
+// per-subsystem staleness and endpoint identity while preserving all optional
+// backend interfaces (such as transferRemote and Sharer).
+func WithEndpoint(r Remote, verifier EndpointVerifier) Remote {
+	if r == nil || verifier == nil {
+		return r
+	}
+	switch target := r.(type) {
+	case remote:
+		if target.liveness != nil {
+			target.liveness.endpoint.Store(&verifier)
+		}
+		return target
+	case sudoRemote:
+		if target.remote.liveness != nil {
+			target.remote.liveness.endpoint.Store(&verifier)
+		}
+		return target
+	case *scpRemote:
+		target.endpoint.Store(&verifier)
+		return target
+	}
+	return &endpointVerifiedRemote{Remote: r, verifier: verifier}
+}
+
+type endpointVerifiedRemote struct {
+	Remote
+	verifier EndpointVerifier
+}
+
+func (r *endpointVerifiedRemote) NeedsReverify(atInitialHome bool) bool {
+	return r != nil && r.verifier != nil && r.verifier.NeedsReverify(atInitialHome)
+}
+
+func (r *endpointVerifiedRemote) EndpointIdentity() string {
+	if r == nil || r.verifier == nil {
+		return ""
+	}
+	return r.verifier.EndpointIdentity()
+}
+
+func endpointIdentity(r Remote) string {
+	if v, ok := r.(interface{ EndpointIdentity() string }); ok {
+		return v.EndpointIdentity()
+	}
+	return ""
+}
+
 // TransportLiveness is optionally implemented by a Remote whose underlying
 // transport can end independently of the caller's session (for example, an
 // auxiliary SSH connection). Once Alive reports false, Worker and Shared
@@ -41,9 +97,17 @@ func WithLiveness(r Remote, alive func() bool) Remote {
 	if r == nil || alive == nil {
 		return r
 	}
-	if rem, ok := r.(remote); ok && rem.liveness != nil {
-		rem.liveness.alive.Store(&alive)
-		return rem
+	switch target := r.(type) {
+	case remote:
+		if target.liveness != nil {
+			target.liveness.alive.Store(&alive)
+		}
+		return target
+	case sudoRemote:
+		if target.remote.liveness != nil {
+			target.remote.liveness.alive.Store(&alive)
+		}
+		return target
 	}
 	return r
 }
@@ -81,8 +145,9 @@ type transferRemote interface {
 }
 
 type remoteLiveness struct {
-	dead  atomic.Bool
-	alive atomic.Pointer[func() bool]
+	dead     atomic.Bool
+	alive    atomic.Pointer[func() bool]
+	endpoint atomic.Pointer[EndpointVerifier]
 }
 
 type remote struct {
@@ -115,6 +180,30 @@ func (client remote) Alive() bool {
 	return true
 }
 
+// NeedsReverify reports whether the attached per-subsystem EndpointVerifier asks
+// for this subsystem to be reopened before the next browse/refresh.
+func (client remote) NeedsReverify(atInitialHome bool) bool {
+	if client.liveness == nil {
+		return false
+	}
+	if ep := client.liveness.endpoint.Load(); ep != nil && *ep != nil {
+		return (*ep).NeedsReverify(atInitialHome)
+	}
+	return false
+}
+
+// EndpointIdentity returns the verified host identity fingerprint attached to
+// this SFTP subsystem, or empty when unavailable.
+func (client remote) EndpointIdentity() string {
+	if client.liveness == nil {
+		return ""
+	}
+	if ep := client.liveness.endpoint.Load(); ep != nil && *ep != nil {
+		return (*ep).EndpointIdentity()
+	}
+	return ""
+}
+
 // Share returns a copy of this remote that releases pool instead of closing the
 // subsystem when it is closed.
 func (client remote) Share(pool *Shared) Remote {
@@ -130,6 +219,13 @@ func (client remote) Close() error {
 		return client.shared.releaseGeneration(client.generation)
 	}
 	err := client.Client.Close()
+	if errors.Is(err, io.EOF) {
+		// Closing the subsystem's input sends the channel's EOF; when the
+		// connection or the channel already ended (a server or gateway closing
+		// right after the last answer), that send reports io.EOF. The session
+		// is already closed cleanly, not failed.
+		err = nil
+	}
 	if client.sshSession != nil {
 		// Closing the subsystem's input ends it on the server, which then
 		// closes the channel; the SSH session answers that close on its own,
@@ -173,6 +269,100 @@ func OpenWithin(ctx context.Context, client *ssh.Client) (Remote, error) {
 		return nil, fmt.Errorf("sftp: SSH client is not connected")
 	}
 	opened, session, err := openSubsystem(ctx, client)
+	return openedRemote(ctx, opened, session, err)
+}
+
+// OpenContext starts an independent SFTP channel on an existing SSH
+// connection. Canceling ctx ends only that channel, not the SSH transport.
+func OpenContext(ctx context.Context, client *ssh.Client) (Remote, error) {
+	if client == nil {
+		return nil, fmt.Errorf("sftp: SSH client is not connected")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The shared transport can itself be blocked writing or rekeying. Do not
+	// keep the caller's transfer slot waiting for that write to return. The
+	// SSH mux bounds outstanding contextual channels, even after cancellation.
+	type result struct {
+		remote Remote
+		err    error
+	}
+	ready := make(chan result)
+	go func() {
+		remote, err := openContext(ctx, client)
+		select {
+		case ready <- result{remote, err}:
+		case <-ctx.Done():
+			if remote != nil {
+				_ = remote.Close()
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-ready:
+		if err := ctx.Err(); err != nil {
+			if r.remote != nil {
+				_ = r.remote.Close()
+			}
+			return nil, err
+		}
+		return r.remote, r.err
+	}
+}
+
+func openContext(ctx context.Context, client *ssh.Client) (Remote, error) {
+	channel, requests, err := client.OpenChannelContext(ctx, "session", nil)
+	if err != nil {
+		return openedRemote(ctx, nil, nil, err)
+	}
+	stream := &sftpChannelStream{
+		AbortableChannel: channel,
+		stop:             context.AfterFunc(ctx, channel.Abort),
+	}
+	go func() {
+		for {
+			select {
+			case <-channel.Aborted():
+				return
+			case request, ok := <-requests:
+				if !ok {
+					return
+				}
+				_ = request.Reply(false, nil)
+			}
+		}
+	}()
+	go io.Copy(io.Discard, channel.Stderr())
+
+	if err := ctx.Err(); err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	ok, err := channel.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{"sftp"}))
+	if err == nil && !ok {
+		err = errors.New("SSH server refused SFTP")
+	}
+	var opened *sftp.Client
+	if err == nil {
+		opened, err = sftp.NewClientPipe(stream, stream)
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		_ = stream.Close()
+		if opened != nil {
+			_ = opened.Close()
+		}
+		return nil, canceled
+	}
+	if err != nil {
+		_ = stream.Close()
+	}
+	return openedRemote(ctx, opened, nil, err)
+}
+
+func openedRemote(ctx context.Context, opened *sftp.Client, session *ssh.Session, err error) (Remote, error) {
 	if err != nil {
 		// Any text ahead of the version packet reads as a length far past the
 		// limit, and the library reports only that: it keeps no unexported type

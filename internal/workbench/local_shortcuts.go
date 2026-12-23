@@ -46,7 +46,7 @@ func (state *State) addLocalShortcutRows() {
 		detail := state.localShortcutShellLabel(shortcut.Shell) + " · " + shortcut.Directory
 		index := len(palette.entries)
 		palette.addDetailed(name, detail, hitConnectShortcuts.At(index))
-		palette.entries[index].hint = detail
+		palette.entries[index].recencyHint = detail
 	}
 }
 

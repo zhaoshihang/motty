@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pkg/sftp"
 	"motty/internal/ai/gate"
 	"motty/internal/ai/mcp"
 	"motty/internal/ai/risk"
@@ -73,6 +75,18 @@ type AgentOptions struct {
 	// HostSelectors optionally limits this process to specific authorized SSH
 	// hosts. Names and addresses resolve to stable catalog IDs at startup.
 	HostSelectors []string
+	// AllHosts grants a named desktop HTTP client dynamic access to every SSH
+	// host currently authorized for agents in config.db.
+	AllHosts bool
+	// Limits belong to this stdio process, never to a client-supplied name.
+	AccessLimit    string
+	AllowedTools   []string
+	AllowSudo      bool
+	SudoNoPassword bool
+	AllowShell     bool
+	// Named HTTP clients follow the desktop mode and transfer root.
+	httpClient string
+	httpRecord string
 	// Keystore holds the vault's data key; nil is the system's, with a key file
 	// beside the vault where there is none.
 	Keystore vault.Keystore
@@ -119,6 +133,9 @@ func (options AgentOptions) withDefaults() AgentOptions {
 // agent is not served unrecorded.
 func ServeAgentMCP(ctx context.Context, in io.Reader, out io.Writer, options AgentOptions) error {
 	options = options.withDefaults()
+	if err := options.validateAccess(); err != nil {
+		return err
+	}
 	catalog, err := readAgentCatalog(options.StatePath)
 	if err != nil {
 		return err
@@ -142,30 +159,47 @@ func ServeAgentMCP(ctx context.Context, in io.Reader, out io.Writer, options Age
 	if err := backend.refreshAccess(); err != nil {
 		return fmt.Errorf("cannot read the access level, so no agent is served: %w", err)
 	}
+	if err := backend.validateTools(); err != nil {
+		return err
+	}
 	if len(backend.currentHosts()) == 0 {
 		fmt.Fprintln(options.Log, "motty mcp-serve: no host is open to agents; turn it on in the host's settings in Motty")
 	}
-	// Only the separately confirmed full-access mode skips approvals. In other
-	// modes nothing can approve a call, so policy requests remain refusals.
-	agentGate := gate.Gate{Backend: backend, Policy: risk.Policy{Enabled: true, AutoUpTo: risk.Low}, NotesEnabled: true, NotesWriteFullAccess: true, HostManageEnabled: true, HostWriteFullAccess: true}
-	server, err := mcp.NewStdio(mcp.Config{
-		Tools:        backend.currentAccess().tools(),
-		Dispatch:     backend.dispatch(agentGate, log),
-		ServerName:   "motty",
-		Version:      "1",
-		CallTimeout:  mcpCallTimeout,
-		Instructions: agentInstructions,
-	})
+	server, err := mcp.NewStdio(backend.agentConfig())
 	if err != nil {
 		return err
 	}
 	backend.accessChanged = func(access *agentAccess) {
-		if err := server.SetTools(access.tools()); err != nil {
+		if err := server.SetTools(access.catalog); err != nil {
 			fmt.Fprintln(options.Log, "motty mcp-serve: cannot tell the client the tools changed:", err)
 		}
 	}
 	defer backend.watchAccess()()
 	return server.Serve(ctx, in, out)
+}
+
+func (backend *agentBackend) validateTools() error {
+	for _, name := range backend.options.AllowedTools {
+		if !backend.currentAccess().allows(name) {
+			return fmt.Errorf("--allow-tool %q is unknown or unavailable with the current access and transfer settings", name)
+		}
+	}
+	return nil
+}
+
+func (backend *agentBackend) agentConfig() mcp.Config {
+	// Only the separately confirmed full-access mode skips approvals. In other
+	// modes nothing can approve a call, so policy requests remain refusals.
+	agentGate := gate.Gate{Backend: backend, Policy: risk.Policy{Enabled: true, AutoUpTo: risk.Low}, NotesEnabled: true, NotesWriteFullAccess: true, HostManageEnabled: true, HostWriteFullAccess: true, ForwardManageEnabled: true, ForwardWriteFullAccess: true}
+	agentGate.Settings = savedSettings(backend.hosts)
+	return mcp.Config{
+		Tools:        backend.currentAccess().catalog,
+		Dispatch:     backend.dispatch(agentGate, backend.auditLog),
+		ServerName:   "motty",
+		Version:      "1",
+		CallTimeout:  mcpCallTimeout,
+		Instructions: agentInstructions,
+	}
 }
 
 // parseTransferRoots decodes the saved list; anything unreadable is no roots.
@@ -229,7 +263,10 @@ func readAgentCatalogKeeping(statePath string, previous []Host) (hostCatalog, er
 	if err != nil {
 		return hostCatalog{}, fmt.Errorf("the saved hosts are damaged: %w", err)
 	}
-	return catalogFromSavedKeeping(saved, systemLogin(), keyMessagesIn(i18n.For(i18n.English)), previous), nil
+	catalog := catalogFromSavedKeeping(saved, systemLogin(), keyMessagesIn(i18n.For(i18n.English)), previous)
+	syncPath := filepath.Join(filepath.Dir(statePath), "ssh-config-sync.json")
+	catalog.syncedHostKeys = func() syncedHostKeys { return readSyncedHostKeys(syncPath) }
+	return catalog, nil
 }
 
 // agentBackend is gate.Backend over the hosts opened to agents. A host connects
@@ -257,6 +294,7 @@ type agentBackend struct {
 	auditLog          *store.Store
 	notes             *headlessNotes
 	hosts             *headlessHosts
+	forwards          *headlessForwards
 
 	// access is the level and transfer directories, read from ai.db before
 	// every call and whenever it changes (agent_access.go). accessMu
@@ -287,12 +325,20 @@ type agentBackend struct {
 	// A state that exists and then disappears is a definite "closed", while a
 	// state this backend was built without (tests, an embedded catalog) is not.
 	stateKnown bool
+	// shellIdleTimeout overrides agentShellIdleTimeout when > 0 (for tests).
+	shellIdleTimeout time.Duration
 }
 
 var _ gate.Backend = (*agentBackend)(nil)
 var _ gate.PermissionsRefresher = (*agentBackend)(nil)
 
 func newAgentBackend(catalog hostCatalog, options AgentOptions) *agentBackend {
+	// The default HTTP and stdio clients follow their own full-access setting.
+	// A named token or an explicit --host selection still needs an opt-in.
+	if len(options.HostSelectors) == 0 && (options.httpClient == "" || options.httpClient == desktopHTTPClient) {
+		options.AllowShell = true
+		options.AllowSudo = !options.SudoNoPassword
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	roots, rootError := validateTransferRoots(options.TransferRoots)
 	backend := &agentBackend{
@@ -305,6 +351,7 @@ func newAgentBackend(catalog hostCatalog, options AgentOptions) *agentBackend {
 		transferRootError: rootError,
 		notes:             newHeadlessNotes(options.StatePath),
 		hosts:             newHeadlessHosts(options.StatePath),
+		forwards:          newHeadlessForwards(options.StatePath),
 	}
 	initial := make(map[string]bool, len(catalog.agentHosts))
 	for _, host := range catalog.hosts {
@@ -364,10 +411,13 @@ func (b *agentBackend) limitToHosts(selectors []string) error {
 	return nil
 }
 
-// readableHostHistory keeps a scoped client from reading cached paths or
-// output from hosts whose permission has since been revoked.
+// readableHostHistory keeps a scoped or dynamic --all-hosts client from reading
+// cached paths or output from hosts whose permission has since been revoked.
 func (b *agentBackend) readableHostHistory(id string) bool {
-	return b.hostScope == nil || (*b.permitted.Load())[id]
+	if b.hostScope != nil || b.options.AllHosts {
+		return (*b.permitted.Load())[id]
+	}
+	return true
 }
 
 // currentHosts returns the hosts of the catalog that are open to agents right
@@ -573,6 +623,7 @@ func (b *agentBackend) Close() {
 	b.transferGroup.Wait()
 	b.notes.Close()
 	b.hosts.Close()
+	b.forwards.Close()
 	for _, job := range jobs {
 		job.cancel()
 	}
@@ -612,7 +663,7 @@ func (b *agentBackend) resolve(handle string) (Host, error) {
 			return host, nil
 		}
 	}
-	if b.hostScope != nil {
+	if b.hostScope != nil || b.options.AllHosts {
 		// An out-of-scope ID cannot be reused as a label for a different host.
 		catalog := b.snapshot()
 		if _, knownID := catalog.hostByCatalogID(handle); knownID {
@@ -726,7 +777,11 @@ func (entry *agentEntry) files() (sftpclient.Remote, error) {
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if entry.remote != nil {
-		return entry.remote, nil
+		if sftpclient.IsAlive(entry.remote) {
+			return entry.remote, nil
+		}
+		_ = entry.remote.Close()
+		entry.remote = nil
 	}
 	if entry.conn == nil {
 		return nil, errors.New("the connection to the host closed")
@@ -739,15 +794,36 @@ func (entry *agentEntry) files() (sftpclient.Remote, error) {
 	return remote, nil
 }
 
-// dropFiles forgets a file client that failed, so the next call opens another.
-func (entry *agentEntry) dropFiles() {
-	entry.mu.Lock()
-	remote := entry.remote
-	entry.remote = nil
-	entry.mu.Unlock()
-	if remote != nil {
-		_ = remote.Close()
+// dropFilesIfDead forgets stale only when the underlying SFTP transport or SSH
+// connection is no longer usable, preserving the shared remote across ordinary
+// SFTP errors (such as missing files or permission denied).
+func (entry *agentEntry) dropFilesIfDead(stale sftpclient.Remote, err error) {
+	if stale == nil || !entry.sftpTransportBroken(stale, err) {
+		return
 	}
+	entry.mu.Lock()
+	matched := entry.remote == stale
+	if matched {
+		entry.remote = nil
+	}
+	entry.mu.Unlock()
+	if matched {
+		_ = stale.Close()
+	}
+}
+
+func (entry *agentEntry) sftpTransportBroken(remote sftpclient.Remote, err error) bool {
+	if !sftpclient.IsAlive(remote) {
+		return true
+	}
+	if errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	conn := entry.connection()
+	return conn == nil || conn.Status().Phase != sshconn.PhaseConnected
 }
 
 func (b *agentBackend) Sessions(context.Context) ([]gate.SessionInfo, error) {
@@ -771,6 +847,7 @@ func (b *agentBackend) Hosts(context.Context) ([]gate.HostInfo, error) {
 		hosts = append(hosts, gate.HostInfo{
 			ID: host.CatalogID, Title: host.Label,
 			Address: catalog.login(host) + "@" + host.Address + ":" + strconv.Itoa(int(host.Port)),
+			Group:   normalizeHostGroupPath(host.Group),
 		})
 	}
 	return hosts, nil
@@ -793,9 +870,13 @@ func (b *agentBackend) Exec(ctx context.Context, args tools.TerminalExecArgs) (g
 		return gate.ExecResult{}, err
 	}
 	defer entry.release()
+	conn := entry.connection()
+	if conn == nil {
+		return gate.ExecResult{}, errors.New("the connection to the host closed")
+	}
 	limited, cancel := context.WithTimeout(ctx, execTimeout(args.TimeoutSeconds))
 	defer cancel()
-	result, err := entry.conn.Exec(limited, args.Command, maxExecOutput)
+	result, err := conn.Exec(limited, args.Command, maxExecOutput)
 	output := strings.ToValidUTF8(string(result.Output), "�")
 	switch {
 	case err == nil:
@@ -818,7 +899,7 @@ func (b *agentBackend) ListDir(ctx context.Context, args tools.SFTPListArgs) ([]
 	}
 	entries, err := listRemoteDir(remote, args.Path)
 	if err != nil {
-		entry.dropFiles()
+		entry.dropFilesIfDead(remote, err)
 		return nil, err
 	}
 	return entries, nil
@@ -836,7 +917,7 @@ func (b *agentBackend) ReadFile(ctx context.Context, args tools.SFTPReadArgs) (s
 	}
 	text, truncated, err := readRemoteFile(remote, args.Path, args.MaxBytes)
 	if err != nil {
-		entry.dropFiles()
+		entry.dropFilesIfDead(remote, err)
 		return "", false, err
 	}
 	return text, truncated, nil
@@ -856,9 +937,7 @@ func (b *agentBackend) WriteFile(ctx context.Context, args tools.SFTPWriteArgs) 
 		return err
 	}
 	if err := sftpclient.WriteFile(remote, args.Path, []byte(args.Content), args.Overwrite); err != nil {
-		if !errors.Is(err, sftpclient.ErrExists) {
-			entry.dropFiles()
-		}
+		entry.dropFilesIfDead(remote, err)
 		return err
 	}
 	return nil
@@ -878,10 +957,33 @@ func (b *agentBackend) Remove(ctx context.Context, args tools.SFTPRemoveArgs) er
 		return err
 	}
 	if err := sftpclient.Delete(remote, args.Path); err != nil {
-		entry.dropFiles()
+		entry.dropFilesIfDead(remote, err)
 		return err
 	}
 	return nil
+}
+
+var (
+	errAgentVaultLocked = errors.New("the saved passwords are locked; unlock them in Motty and try again")
+	errAgentVaultLegacy = errors.New("the saved passwords need the master password in Motty")
+)
+
+// Agent calls must never bring up a system unlock prompt.
+func (b *agentBackend) openAgentVault() (*vault.Vault, error) {
+	secrets, err := vault.Open(b.options.VaultPath, b.options.Keystore)
+	if err != nil || secrets.Len() == 0 {
+		return nil, err
+	}
+	switch err := secrets.PrepareIfUnlocked(); {
+	case err == nil:
+		return secrets, nil
+	case errors.Is(err, vault.ErrKeystoreLocked):
+		return nil, errAgentVaultLocked
+	case errors.Is(err, vault.ErrNeedsConversion):
+		return nil, errAgentVaultLegacy
+	default:
+		return nil, err
+	}
 }
 
 // dial connects to a host and answers every question the connection asks from
@@ -889,10 +991,11 @@ func (b *agentBackend) Remove(ctx context.Context, args tools.SFTPRemoveArgs) er
 // one-time code that is not saved, or a locked vault ends the attempt with a
 // message that says what to do in Motty.
 func (b *agentBackend) dial(ctx context.Context, host Host) (*sshconn.Conn, error) {
-	secrets, err := vault.Open(b.options.VaultPath, b.options.Keystore)
-	if err != nil {
-		secrets = nil // no saved secrets this time; key and agent logins still work
+	secrets, err := b.openAgentVault()
+	if err == errAgentVaultLocked || err == errAgentVaultLegacy {
+		return nil, err
 	}
+	// Other vault failures still allow key and agent logins.
 	changed := make(chan struct{}, 1)
 	env := connectEnv{
 		KnownHostsPath: b.options.KnownHostsPath,
@@ -968,7 +1071,7 @@ func (b *agentBackend) answerAgentPrompt(conn *sshconn.Conn, host Host, status s
 		if secrets == nil || secrets.Len() == 0 {
 			return "", nil // nothing saved: do not ask the system's store for a key
 		}
-		value, found, err := secrets.Get(name)
+		value, found, err := secrets.GetIfKeyLoaded(name)
 		switch {
 		case errors.Is(err, vault.ErrNeedsConversion):
 			return "", errors.New("the saved passwords are still locked by the master password of an earlier version, which an agent cannot enter; open Motty and enter it once")
@@ -1077,6 +1180,34 @@ func (b *agentBackend) EditHost(ctx context.Context, a tools.HostEditArgs) (stri
 	return b.hosts.Edit(a, b.hostConnected)
 }
 
+// ListForwards and UpdateForward serve the saved port forwards without a window.
+// A change is a compare-and-swap against the records another process may have
+// changed, and Motty applies it when it next reloads its configuration.
+func (b *agentBackend) ListForwards(ctx context.Context, a tools.ForwardListArgs) (string, error) {
+	return b.forwards.List(a)
+}
+
+func (b *agentBackend) UpdateForward(ctx context.Context, a tools.ForwardUpdateArgs) (string, error) {
+	return b.forwards.Update(a)
+}
+
+// CreateForward adds a saved forward through the configuration store. The host
+// must be an authorized plain SSH host: a forward saved for another host is not
+// something this server may create.
+func (b *agentBackend) CreateForward(ctx context.Context, a tools.ForwardCreateArgs) (string, error) {
+	for _, host := range b.currentHosts() {
+		if host.CatalogID == a.HostID && !host.bootTerminal() {
+			return b.forwards.Create(a, host)
+		}
+	}
+	return hostFailureJSON("not_found", "no authorized plain SSH host has host_id %s; call list_hosts", a.HostID), nil
+}
+
+// RemoveForward deletes a saved forward through the configuration store.
+func (b *agentBackend) RemoveForward(ctx context.Context, a tools.ForwardRemoveArgs) (string, error) {
+	return b.forwards.Remove(a)
+}
+
 // hostConnected reports whether this server has an open connection to a catalog
 // host, which makes deleting it unsafe while a call may be using it.
 func (b *agentBackend) hostConnected(catalogID string) bool {
@@ -1098,7 +1229,10 @@ func (b *agentBackend) dispatch(agentGate gate.Gate, log *store.Store) func(cont
 		access := b.currentAccess()
 		call := agentGate
 		call.Mode = access.mode
-		result := call.Run(withCallAccess(ctx, access), name, raw)
+		result := gate.Result{Text: "tool is not enabled for this client", IsError: true, Denied: true}
+		if access.allows(name) {
+			result = call.Run(withCallAccess(ctx, access), name, raw)
+		}
 		b.audit(ctx, log, name, raw, result)
 		return result
 	}
@@ -1117,8 +1251,10 @@ func (b *agentBackend) audited(agentGate gate.Gate, log *store.Store) func(conte
 // audit records one call: when, which host, which tool, the command or path,
 // and how it ended. Never the output.
 func (b *agentBackend) audit(ctx context.Context, log *store.Store, name string, raw []byte, result gate.Result) {
+	isSettings := name == tools.NameSettingsSearch || name == tools.NameSettingsSet
 	isNote := name == tools.NameNoteQuery || name == tools.NameNoteEdit
 	isHost := name == tools.NameHostQuery || name == tools.NameHostEdit
+	isForward := name == tools.NameForwardList || name == tools.NameForwardUpdate || name == tools.NameForwardCreate || name == tools.NameForwardRemove
 	var call struct {
 		Session    string   `json:"session"`
 		Sessions   []string `json:"sessions"`
@@ -1129,9 +1265,11 @@ func (b *agentBackend) audit(ctx context.Context, log *store.Store, name string,
 		TransferID string   `json:"transfer_id"`
 		JobID      string   `json:"job_id"`
 		Cwd        string   `json:"cwd"`
+		Data       string   `json:"data"`
+		Enter      bool     `json:"enter"`
 	}
 	_ = json.Unmarshal(raw, &call)
-	if call.JobID == "" && name == tools.NameTerminalStart {
+	if call.JobID == "" && (name == tools.NameTerminalStart || name == tools.NameTerminalShellOpen) {
 		var view struct {
 			JobID string `json:"job_id"`
 		}
@@ -1161,7 +1299,7 @@ func (b *agentBackend) audit(ctx context.Context, log *store.Store, name string,
 			hostIDs, labels = append(hostIDs, id), append(labels, id)
 		}
 	}
-	if len(ids) == 0 && !isNote && !isHost && name != tools.NameListSessions && name != tools.NameListHosts {
+	if len(ids) == 0 && !isSettings && !isNote && !isHost && !isForward && name != tools.NameListSessions && name != tools.NameListHosts {
 		if host, err := b.resolve(""); err == nil { // the only host there is
 			hostIDs, labels = []string{host.CatalogID}, []string{host.Label}
 		}
@@ -1189,6 +1327,13 @@ func (b *agentBackend) audit(ctx context.Context, log *store.Store, name string,
 	if call.JobID != "" && summary == "" {
 		summary = "job " + call.JobID
 	}
+	if name == tools.NameTerminalShellSend {
+		// A PTY write can be a partial command or a response to a secret prompt.
+		summary = fmt.Sprintf("job %q: %d bytes, enter=%t", call.JobID, len(call.Data), call.Enter)
+	}
+	if isSettings {
+		hostIDs, labels, summary = nil, []string{"settings"}, ""
+	}
 	if isNote {
 		hostIDs, labels = nil, []string{"notes"}
 		summary = noteAuditSummary(name, raw)
@@ -1196,6 +1341,13 @@ func (b *agentBackend) audit(ctx context.Context, log *store.Store, name string,
 	if isHost {
 		hostIDs, labels = nil, []string{"catalog"}
 		summary = hostAuditSummary(name, raw)
+	}
+	if isForward {
+		hostIDs, labels = nil, []string{"forwards"}
+		summary = forwardAuditSummary(name, raw)
+	}
+	if b.options.httpClient != "" {
+		summary = "[http " + b.options.httpClient + "] " + summary
 	}
 	_ = log.RecordAudit(store.AuditEntry{
 		HostID: strings.Join(hostIDs, ","), HostLabel: strings.Join(labels, ", "),
@@ -1237,6 +1389,32 @@ func noteAuditSummary(name string, raw []byte) string {
 		return strings.Join(parts, " ")
 	}
 	return ""
+}
+
+// forwardAuditSummary names which saved forward a call concerned, never its
+// destination address.
+func forwardAuditSummary(name string, raw []byte) string {
+	switch name {
+	case tools.NameForwardList:
+		return "list"
+	case tools.NameForwardCreate:
+		a, err := tools.DecodeForwardCreate(raw)
+		if err != nil {
+			return ""
+		}
+		return "create " + a.Label
+	case tools.NameForwardRemove:
+		a, err := tools.DecodeForwardRemove(raw)
+		if err != nil {
+			return ""
+		}
+		return "remove " + strconv.FormatUint(uint64(a.ForwardID), 10)
+	}
+	a, err := tools.DecodeForwardUpdate(raw)
+	if err != nil {
+		return ""
+	}
+	return "update " + strconv.FormatUint(uint64(a.ForwardID), 10)
 }
 
 // hostAuditSummary names what a host catalog call was about, never an address or

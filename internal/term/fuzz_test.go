@@ -34,7 +34,7 @@ func checkInvariants(t testing.TB, term *Terminal) {
 			checkLine(t, l, cols)
 		}
 	}
-	if term.histCount > term.histMax {
+	if term.histMax >= 0 && term.histCount > term.histMax {
 		t.Fatalf("history holds %d lines, max %d", term.histCount, term.histMax)
 	}
 	if term.histCount > 0 && term.histHead >= len(term.hist) {
@@ -141,6 +141,7 @@ var corpus = []string{
 	"\x1b]0;" + strings.Repeat("✳АМНП😀", maxOSC) + "\x07\x1b]2;recovered\x07",
 	"\x1b]8;id=docs;https://example.test/文档\x1b\\linked text\x1b]8;;\x07",
 	"\x1b]52;c;SGVsbG8sIOS4lueVjA==\x07",
+	"\x1b]777;motty-suggestion;owner;#d3aa8d\x07prompt $ git\x1b[38;2;211;170;141m status\x1b[0m",
 	"tab\tseparated\tvalues\r\n\x1b[2Kcleared\r\n",
 	"e\u0301 combining and \U0001F600 emoji\r\n",
 	"\x1b(0lqqqk\x1b(B\r\n\x1b[3@ins\x1b[2Pdel\x1b[5Xech\r\n",

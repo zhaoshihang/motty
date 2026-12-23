@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
 	"motty/internal/i18n"
 	"motty/internal/update"
@@ -175,4 +176,31 @@ func TestSavedUpdateChoicesSurviveTheForkDefault(t *testing.T) {
 			}
 		})
 	}
+}
+
+func labelDriver(t *testing.T, state *State) *app.Driver {
+	t.Helper()
+	var canvas gfx.Canvas
+	driver, err := app.NewDriver(state.WindowConfig(app.Config{Title: "labels", Width: 1100, Height: 900, Tree: Tree(),
+		Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key, OnShortcut: state.Shortcut, OnResize: state.Resize}), &canvas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(driver.Close)
+	return driver
+}
+
+func clickPaintedLabel(t *testing.T, driver *app.Driver, label string) {
+	t.Helper()
+	hits := driver.Snapshot().Hits
+	for index := len(hits) - 1; index >= 0; index-- {
+		hit := hits[index]
+		if hit.Label == label && hit.Role == gfx.RoleButton && hit.Bounds.Width > 0 {
+			if err := driver.Click(hit.Bounds.X+hit.Bounds.Width/2, hit.Bounds.Y+hit.Bounds.Height/2); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatalf("the painted button %q was not found", label)
 }

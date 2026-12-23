@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"bytes"
 	"time"
 	"unicode/utf8"
 
@@ -299,14 +300,15 @@ func (prediction *terminalPrediction) captureBase(screen *term.Terminal) bool {
 	}
 	prediction.baseCols = cols
 	prediction.anchorX, prediction.anchorY = cursor.X, cursor.Y
-	prediction.baseEditEnd = predictionRowEditEnd(base, cols, cursor.X)
+	prediction.baseEditEnd = predictionRowEditEnd(screen, base, cols, cursor.X)
 	return true
 }
 
 // prepareInput validates shared preconditions before appending one or more ops.
 // keepProven allows a previously proven line to stay proven across predicted
 // editing keys even after noteShellInput cleared terminal.inputLine.
-func (prediction *terminalPrediction) prepareInput(screen *term.Terminal, now time.Duration, proof, keepProven bool) (wasVisible, proceed bool) {
+func (prediction *terminalPrediction) prepareInput(t *terminal, now time.Duration, proof, keepProven bool) (wasVisible, proceed bool) {
+	screen := t.screen
 	wasVisible = prediction.visibleAt(now)
 	if prediction.sealed {
 		if prediction.stale(now) {
@@ -321,7 +323,7 @@ func (prediction *terminalPrediction) prepareInput(screen *term.Terminal, now ti
 	case prediction.proven && !proof && !keepProven:
 		prediction.reset() // the line was left
 	}
-	if !predictionContextSafe(screen) {
+	if !predictionContextSafe(t) {
 		prediction.reset()
 		return wasVisible, false
 	}
@@ -344,11 +346,12 @@ func (prediction *terminalPrediction) prepareInput(screen *term.Terminal, now ti
 // input records accepted printable input; proof says the shell's prompt proof
 // holds, and inputID is the transport's id for this input (zero when it does
 // not report one). It reports whether the overlay changed or may have.
-func (prediction *terminalPrediction) input(screen *term.Terminal, input []byte, now time.Duration, proof bool, inputID uint64) bool {
+func (prediction *terminalPrediction) input(t *terminal, input []byte, now time.Duration, proof bool, inputID uint64) bool {
 	if len(input) == 0 {
 		return false
 	}
-	wasVisible, proceed := prediction.prepareInput(screen, now, proof, prediction.opCount > 0)
+	screen := t.screen
+	wasVisible, proceed := prediction.prepareInput(t, now, proof, prediction.opCount > 0)
 	if !proceed {
 		return wasVisible != prediction.visibleAt(now) || (wasVisible && prediction.sealed && prediction.opCount == 0)
 	}
@@ -392,6 +395,22 @@ func (prediction *terminalPrediction) input(screen *term.Terminal, input []byte,
 	return wasVisible || prediction.visibleAt(now)
 }
 
+// rememberInputStart records the earliest insertion observed on this physical
+// row, including a paste whose display is left entirely to the server. Keys
+// and control sequences cannot establish an insertion boundary.
+func (prediction *terminalPrediction) rememberInputStart(t *terminal, input []byte) {
+	input = bytes.TrimSuffix(bytes.TrimPrefix(input, []byte("\x1b[200~")), []byte("\x1b[201~"))
+	if len(input) == 0 || !predictionContextSafe(t) || prediction.inputStart(t.screen) != 0 {
+		return
+	}
+	if _, _, ok := predictionMeasure(input); !ok {
+		return
+	}
+	prediction.inputStartX = t.screen.Cursor().X
+	prediction.inputStartRowID, _ = t.screen.LiveCursorStamp()
+	prediction.inputStartCols, _ = t.screen.Size()
+}
+
 // inputStart is the column where typing on this row began, or zero when the
 // row has no recorded start. The boundary belongs to the row: a reset that
 // stays on the same input line (a Tab completion redraws it) keeps it, while a
@@ -426,7 +445,7 @@ func (prediction *terminalPrediction) atInputStart(screen *term.Terminal) bool {
 // key records a predicted editing or cursor-movement key (Backspace, Delete,
 // Left, Right). It returns (handled, redraw): handled is false for any key the
 // prediction engine does not model (which the caller resets or seals).
-func (prediction *terminalPrediction) key(screen *term.Terminal, logical []byte, now time.Duration, proof bool, inputID uint64) (handled, redraw bool) {
+func (prediction *terminalPrediction) key(t *terminal, logical []byte, now time.Duration, proof bool, inputID uint64) (handled, redraw bool) {
 	kind, ok := predictionKeyOp(logical)
 	if !ok {
 		return false, false
@@ -434,7 +453,8 @@ func (prediction *terminalPrediction) key(screen *term.Terminal, logical []byte,
 	if prediction.sealed {
 		return true, prediction.reset()
 	}
-	wasVisible, proceed := prediction.prepareInput(screen, now, proof, true)
+	screen := t.screen
+	wasVisible, proceed := prediction.prepareInput(t, now, proof, true)
 	if !proceed {
 		return true, wasVisible != prediction.visibleAt(now)
 	}
@@ -500,7 +520,7 @@ func (prediction *terminalPrediction) reconcile(screen *term.Terminal, now time.
 	// Output that left the row and cursor unchanged (a title, a bell, etc.)
 	// cannot prove or confirm any pending edit, even if a sequence of ops such
 	// as Insert + Backspace or Left + Right restores the base row.
-	if predictionStateMatches(screenRow, cols, cursor.X, base, prediction.anchorX, prediction.baseEditEnd, prediction.baseEditEnd) {
+	if predictionStateMatches(screen, screenRow, cols, cursor.X, base, prediction.anchorX, prediction.baseEditEnd, prediction.baseEditEnd) {
 		return wasVisible
 	}
 
@@ -524,7 +544,7 @@ func (prediction *terminalPrediction) reconcile(screen *term.Terminal, now time.
 		if dTo > maxErased {
 			maxErased = dTo
 		}
-		if predictionStateMatches(screenRow, cols, cursor.X, sim, simX, simEnd, maxErased) {
+		if predictionStateMatches(screen, screenRow, cols, cursor.X, sim, simX, simEnd, maxErased) {
 			if match == 0 || (prediction.ops[i].inputID > 0 && prediction.ops[i].inputID <= prediction.ackedInput) {
 				match = i + 1
 			}
@@ -733,7 +753,7 @@ func writePredictionCell(cells []term.Cell, col int, r rune, w int) {
 	}
 }
 
-func predictionStateMatches(screenRow term.Row, cols, screenCursorX int, sim []term.Cell, simCursorX, simEditEnd, erasedEnd int) bool {
+func predictionStateMatches(screen *term.Terminal, screenRow term.Row, cols, screenCursorX int, sim []term.Cell, simCursorX, simEditEnd, erasedEnd int) bool {
 	if screenCursorX != simCursorX {
 		return false
 	}
@@ -771,22 +791,22 @@ func predictionStateMatches(screenRow term.Row, cols, screenCursorX int, sim []t
 		}
 	}
 	// Cells erased by Backspace/Delete past the new end must be blank or a
-	// shell's grey autosuggestion, not un-deleted normal text.
+	// shell's autosuggestion, not un-deleted normal text.
 	checkEnd := min(erasedEnd, cols)
 	for col := limit; col < checkEnd; col++ {
 		sc := cellAt(col)
-		if sc.R != 0 && sc.R != ' ' && !predictionSuggestionCell(sc) {
+		if sc.R != 0 && sc.R != ' ' && !screen.IsSuggestionCell(sc) {
 			return false
 		}
 	}
 	return true
 }
 
-func predictionRowEditEnd(cells []term.Cell, cols, cursorX int) int {
+func predictionRowEditEnd(screen *term.Terminal, cells []term.Cell, cols, cursorX int) int {
 	end := cursorX
 	for end < cols {
 		c := cells[end]
-		if c.R == 0 || predictionSuggestionCell(c) {
+		if c.R == 0 || screen.IsSuggestionCell(c) {
 			break
 		}
 		if c.Attr&term.WideHead != 0 {
@@ -802,23 +822,6 @@ func predictionRowEditEnd(cells []term.Cell, cols, cursorX int) int {
 		end--
 	}
 	return end
-}
-
-// predictionSuggestionCell reports a cell drawn the way shells draw a grey
-// autosuggestion after the cursor (fish, zsh-autosuggestions).
-func predictionSuggestionCell(cell term.Cell) bool {
-	if cell.Attr&term.Dim != 0 {
-		return true
-	}
-	switch cell.FG.Kind() {
-	case term.PaletteColor:
-		index := cell.FG.Index()
-		return index == 8 || index >= 232
-	case term.TrueColor:
-		red, green, blue := cell.FG.Components()
-		return red == green && green == blue && red > 0x30 && red < 0xb0
-	}
-	return false
 }
 
 func predictionExtractSuffix(cells []term.Cell, from, to int) string {
@@ -864,9 +867,10 @@ func predictionKeyOp(logical []byte) (predictionOpKind, bool) {
 	return 0, false
 }
 
-func predictionContextSafe(screen *term.Terminal) bool {
+func predictionContextSafe(t *terminal) bool {
+	screen := t.screen
 	cursor := screen.Cursor()
-	return cursor.Visible && screen.ViewOffset() == 0 && !screen.Modes().AltScreen
+	return cursor.Visible && !t.scrolledBack() && !screen.Modes().AltScreen
 }
 
 func predictionMeasure(input []byte) (cells, runes int, ok bool) {

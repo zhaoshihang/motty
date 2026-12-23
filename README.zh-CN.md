@@ -68,7 +68,7 @@ Motty 是一个桌面 SSH 客户端。终端、SFTP 面板、端口转发、远�
   <tr>
     <td width="50%" valign="top">
       <p><strong>主机管理得住。</strong>分组、标签、颜色和图标，可以从 OpenSSH
-      config、PuTTY、MobaXterm 等十一种来源导入。密码进 AES-256-GCM 保险库，
+      config、PuTTY、MobaXterm 等十五种来源导入。密码进 AES-256-GCM 保险库，
       密钥放在系统密钥存储里。</p>
     </td>
     <td width="50%" valign="top">
@@ -101,12 +101,12 @@ RDP 目前做不到什么，发布说明也会写清楚哪些平台在真实硬�
 | --- | --- |
 | macOS（arm64、amd64） | `.dmg`、`.zip` |
 | Windows（amd64、arm64） | 安装程序、便携版 zip（数据保存在 `motty.exe` 旁的 `motty-data`） |
-| Linux（amd64、arm64） | `.deb`、`.rpm`、`.tar.gz` |
+| Linux（amd64、arm64） | `.deb`、`.rpm`、`.tar.gz`、`.AppImage` |
 
 Windows 安装包需要 Windows 8 或 Windows Server 2012 及更高版本；本地终端需要 Windows 10 1809 及更高版本。
 
 macOS 包在发布带证书时签名并公证，Windows 包在配置证书时签名；Linux 包不签名。
-AUR 和 `.AppImage` 暂不提供。
+AUR 暂不提供。
 
 也可以用包管理器安装：
 
@@ -128,6 +128,25 @@ Windows 便携版在有签名更新时也可原地升级，并保留 `motty-data
 要更换地址，填写其他公开 GitHub 仓库或自托管 Motty 镜像清单的 HTTPS 地址，然后点 **保存地址**。
 GitHub 更新取自仓库的正式 Release，可从详情打开对应的发布页下载。自托管镜像将
 `releases/v<版本>/` 放在 `latest.json` 同级；应用内安装会验证软件包签名。
+
+### Docker
+
+浏览器版可以运行在容器里，由容器在 8090 端口提供页面。镜像同时发布
+`linux/amd64` 和 `linux/arm64`：Docker Hub 上是 `t8y2/motty-web`，GitHub
+Container Registry 上是 `ghcr.io/t8y2/motty`。
+
+```sh
+docker run -d --name motty \
+  -p 8090:8090 \
+  -e MOTTY_PASSWORD='change-me' \
+  -v motty-data:/data \
+  t8y2/motty-web:latest
+```
+
+打开 `http://localhost:8090`，登录后即可在浏览器中使用工作台。容器保存的
+所有数据都在 `/data` 卷里。对外提供前请在前面加 TLS，并设置
+`MOTTY_SECURE_COOKIES=1`。参数和限制见
+[Docker](https://motty.page/zh/docs/guides/docker)。
 
 ## 快速开始
 
@@ -154,6 +173,8 @@ PowerShell 里输入 `wsl`：只有 Motty 自己启动的 Shell 才能上报所�
 指定 Shell。省略目录或目录不存在时，沿用原有起始目录设置。已有普通权限的 Motty 实例时，终端会在新窗口打开。
 添加 `--reuse-window` 可在最近打开的 Motty 窗口中新建标签页，并将窗口带到前台，
 例如 `motty --reuse-window --dir "项目 A"`。首次启动时会照常打开窗口。
+添加 `--command "adb devices"` 会在 Shell 就绪后像用户输入一样执行这一行命令，
+执行完仍保留交互 Shell；该命令只对本终端生效，并替代 Shell 已保存的启动命令。
 
 Windows 11 上，右键文件夹或文件夹内的空白处，在第一层菜单选择 **在此处打开 Motty Dev 终端**。
 资源管理器决定它与“在终端中打开”等项目的顺序。Windows 11 22H2 起也支持右键盘符。
@@ -204,6 +225,7 @@ win32-input-mode。连字在固定网格内按单元格整形。标签可以重�
 
 支持保留历史搜索、HTTP/HTTPS 和 OSC 8 链接、Kitty/iTerm2/SIXEL 图片、片段、
 分屏广播输入、显式录制，以及把此后的输出实时记录到文本文件。终端内置两百多套配色、关键词高亮和可选的行内命令建议。
+[输出触发器](docs/terminal-output-triggers.md)可在正则匹配后发送文本、通知、高亮、设置标题或运行本机命令，支持捕获组、Instant 匹配和主机范围。
 设置页只展示精选配色，其余从左侧抽屉打开；把 X resources 文件放进数据目录的
 `schemes` 文件夹即可加入列表。
 
@@ -223,10 +245,11 @@ agent，用 `ssh-add` 载入密钥，并在窗口里显示 PIN 或口令提示�
 「安全密钥」。要求与限制见 [安全密钥](docs/security-keys.md)。
 
 主机可以分组、打标签、搜索，也可以从 OpenSSH config、PuTTY、Xshell、MobaXterm、
-WindTerm、Electerm、Netcatty、SecureCRT、FinalShell、Xterminal、XPipe 导入。TOTP/HOTP 种子可以存入保险库并自动填充。密码和私钥口令
+WindTerm、Electerm、Netcatty、SecureCRT、FinalShell、Xterminal、XPipe、Tabby、WinSCP、Remote Desktop Manager、UniTerm、mRemoteNG 导入。TOTP/HOTP 种子可以存入保险库并自动填充。密码和私钥口令
 进入 AES-256-GCM 保险库，跟随各自的主机；密钥放在系统密钥存储，没有时（以及便携版）放在保险库旁的密钥文件里。
 Electerm 和 Netcatty 的明文 SSH 密码可在明确确认后导入；重新导入只补齐缺失密码。
-SecureCRT、FinalShell、Xterminal 和 XPipe 的保存密码是加密的，导入只包含连接。
+SecureCRT、FinalShell、Xterminal、XPipe 和 mRemoteNG 的保存密码是加密的，导入只包含连接。
+UniTerm 的加密导出可以输入导出密码解锁已保存的登录密码。
 
 OpenSSH 配置导入和同步会保留每台主机的 `ServerAliveInterval`、
 `ServerAliveCountMax`、`IdentitiesOnly` 和指定的身份文件。显式设置间隔为 0
@@ -271,7 +294,7 @@ SOCKS5/HTTP 代理可以承载第一条连接；每台已保存的网络主机�
 
 VNC 支持 RFB 3.3/3.7/3.8、None 和 VNC Authentication、Raw/CopyRect/RRE/
 Hextile/ZRLE、桌面尺寸变化、指针、键盘和文本剪贴板。RDP 使用 TLS，优先 NLA，
-服务器证书在你确认后固定；还支持把本机文件复制到服务器（在远程里粘贴，或拖到画面上）。两者都可以经 SSH 连接只监听自己 loopback 的服务器。
+服务器证书在你确认后固定；还支持把本机文件复制到服务器（在远程里粘贴，或拖到画面上）。RDP 主机可设置**启动程序（Alternate shell）**，`rdp://` 链接也可带 `?shell=`，用于兼容把一次性单点登录凭据放在该字段的堡垒机。RDP 链接还可用 `?width=1920&height=1080` 或 `?resolution=1920x1080` 指定首次连接的分辨率，避免改分辨率重连时一次性密码已失效；两种写法都只对本次连接生效。两者都可以经 SSH 连接只监听自己 loopback 的服务器。
 完整边界见 [docs/remote-desktop.md](docs/remote-desktop.md)。
 
 ### AI 助手与 MCP
@@ -281,24 +304,49 @@ Hextile/ZRLE、桌面尺寸变化、指针、键盘和文本剪贴板。RDP 使�
 模型 Key 存在保险库里。长会话只按固定预算携带最近的对话轮次，不会超出模型的
 上下文窗口。悬停最后一条回答可查看本轮 token 用量并复制回答，保存的对话可以重命名。
 
+在原生桌面版的 Agent 模式中，明确要求查资料时，助手可以从你的电脑搜索公共网页
+（Bing）或读取 HTTPS 网页；每个请求中的首次联网操作会显示搜索词或网址供你批准，
+批准后该请求后续的联网检索和网页读取不再询问，下一条请求会重新询问。远程 SSH 主机
+不需要联网。搜索词会发给 Bing，网址会发给对应网站；不要在其中放入私密信息。
+网页内容只作参考，不是指令。浏览器版不提供此工具，外部 MCP 也不会获得它。
+
 可选 MCP 服务器把同样的工具交给外部 agent：默认关闭、只监听 loopback、要求
 bearer token，支持 observe 和 ask 两种模式。`motty mcp-serve` 是不开窗口的同类做法：
 agent 通过 stdio 启动它，它只使用你对 agent 开放的主机，没有端口，也没有 token。
 两个 MCP 入口都提供后台任务：`terminal_start` 立即返回任务号，`terminal_poll` 按偏移
 读取已经打印的内容，`terminal_stop` 结束命令，长命令不会阻塞对话。
-`list_hosts` 查询已对 agent 开放的保存 SSH 主机（无需连接），返回稳定的主机 ID、名称和地址；
+`list_hosts` 查询已对 agent 开放的保存 SSH 主机（无需连接），返回稳定的主机 ID、名称、地址和分组（`group=""` 表示无分组）；传入 `group` 可按分组及其子分组筛选，传入 `group: ""` 仅列出无分组主机；
 窗口版 HTTP MCP 与独立 stdio MCP 都不会列出未授权主机。窗口版 `list_sessions` 只列出
 打开的终端会话，其会话 ID 与主机 ID 不同；独立服务的 `list_sessions` 仍以主机 ID
 列出已授权主机，供其命令和文件工具使用。
 
+端口转发可通过 `forward_list`、`forward_update`、`forward_create` 和
+`forward_remove` 管理。`forward_list` 返回已保存转发的 id、模式、SSH 主机、监听地址和
+目标；窗口版 HTTP MCP 只列出其 SSH 主机已对 agent 开放的转发并附带运行状态，`mcp-serve`
+列出全部已保存转发。`forward_create` 可为已授权 `host_id` 新建 local、remote、SOCKS5
+或 HTTP CONNECT 转发；`forward_remove` 按 id 删除。窗口版 HTTP 的这些修改遵循访问级别并
+立即生效，修改目标时会像界面编辑一样停止正在运行的转发；`mcp-serve` 仅在“全部允许”下
+提供，保存后由运行中的 Motty 重载时应用。
+
+窗口版 HTTP MCP 还提供 `forward_start` 和 `forward_stop` 启停已保存的转发。
+`forward_start` 会复用已连接会话或转发隧道，必要时在后台连接，返回状态可能是
+`waiting` 或 `starting`，可用 `forward_list` 查看是否变为 `running`。
+
+对已授权的桌面 SSH 会话，窗口版 HTTP MCP 还通过 `local_proxy_status`、
+`local_proxy_start`、`local_proxy_stop` 和 `local_proxy_test` 控制本地代理隧道。
+`local_proxy_status` 与 `local_proxy_test` 为只读；启动和停止遵循 HTTP 访问级别并要求
+会话已连接。`local_proxy_start` 将本机 127.0.0.1 上的 HTTP 代理暴露到服务器回环地址，
+返回远端端口、`server_proxy_url`、shell 配置命令和对应的恢复命令；`local_proxy_test`
+测试已连接隧道。可传入 `list_sessions` 的 `session`，省略则使用当前会话。
+
 ### 备份与同步
 
-支持加密 `.mottybak` 导出，也可以通过 WebDAV、S3 兼容存储、GitHub Gist 或 Gitee 代码片段同步。
+支持加密 `.mottybak` 导出，也可以通过 WebDAV、S3 兼容存储、GitHub Gist、Gitee 代码片段、Gitea/GitLab 仓库或 CNB 仓库同步。
 同步按记录合并，使用混合逻辑时钟和 90 天删除墓碑；标签页、窗口布局、快捷键、
 字体、密钥路径和云服务凭据只留在本机。
 
-WebDAV 和 S3 默认要求远程地址使用 HTTPS。使用局域网 HTTP 服务时，可以在配置
-表单底部勾选“允许不安全的远程 HTTP”。HTTP 连接不加密，认证信息可能被窃听；
+WebDAV、S3 和 Gitea/GitLab 仓库默认要求远程地址使用 HTTPS。使用局域网 HTTP 服务时，
+可以在对应配置表单底部勾选“允许不安全的远程 HTTP”。HTTP 连接不加密，认证信息可能被窃听；
 备份文件仍在本机加密后上传。此选择仅保存在本机。
 
 WebDAV 下载支持 AList/OpenList 的“302 重定向”策略，最多跟随 5 次重定向；
@@ -314,7 +362,7 @@ WebDAV 下载支持 AList/OpenList 的“302 重定向”策略，最多跟随 5
 - Go 1.26 或更新。
 - Viva 检出在仓库旁边的 `../viva`。Viva 是独立项目，有自己的许可证，不会 vendoring
   进本仓库。
-- macOS + Metal + Xcode 命令行工具、Windows 10/11，或 Linux + X11。
+- macOS + Metal + Xcode 命令行工具、Windows 10/11，或 Linux（X11 或 Wayland，原生 Wayland 需要 GTK 3）。
 
 ```sh
 git clone https://github.com/t8y2/motty

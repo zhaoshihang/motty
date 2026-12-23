@@ -22,6 +22,7 @@ var (
 	hitCopyCredentialConfirmClose   = tree.ID(copyInfoHits, "copy-credential-confirm-close")
 	hitCopyCredentialConfirmCancel  = tree.ID(copyInfoHits, "copy-credential-confirm-cancel")
 	hitCopyCredentialConfirmOK      = tree.ID(copyInfoHits, "copy-credential-confirm-ok")
+	hitCopyCredentialConfirmQuiet   = tree.ID(copyInfoHits, "copy-credential-confirm-quiet")
 )
 
 // defaultSecretClipboardTTL is how long a copied password stays on the system
@@ -51,6 +52,9 @@ const (
 type copyCredentialConfirm struct {
 	host Host
 	kind credentialCopyKind
+	// quiet is the "do not ask again" box: confirming with it on skips this
+	// dialog for later copies, as the setting does.
+	quiet bool
 }
 
 // secretClipboardState tracks the active auto-clear callback and timer for
@@ -70,7 +74,7 @@ type secretClipboardState struct {
 // fabricate the local OS user.
 func (state *State) connectionCopyUsername(host Host) string {
 	switch {
-	case host.ID == localHostID || host.Protocol == protocolSerial || host.Protocol == protocolADB:
+	case host.ID == localHostID || host.Protocol == protocolSerial || host.Protocol == protocolADB || host.Protocol == protocolWeb:
 		return ""
 	case host.isWSL():
 		return host.User
@@ -93,7 +97,7 @@ func (state *State) hostPasswordSecretNameForCopy(host Host) (string, bool) {
 		if !host.Auth.usesPassword() {
 			return "", false
 		}
-	case protocolVNC, protocolRDP:
+	case protocolTelnet, protocolVNC, protocolRDP, protocolSPICE:
 	default:
 		return "", false
 	}
@@ -110,9 +114,9 @@ func (state *State) hostPasswordSecretNameForCopy(host Host) (string, bool) {
 // copied — alone, or with its connection info — so both copy rows are offered
 // or omitted together: the platform clipboard must take a secret with its
 // privacy hints, and the host's configuration must hold a saved password.
-// Private-key, agent, Kerberos, Telnet, Serial, WSL, and local hosts return
-// false so their menus omit the rows altogether, as does every host where the
-// clipboard cannot keep a secret out of history and sync.
+// Private-key, agent, Kerberos, Serial, WSL, and local hosts return false so
+// their menus omit the rows altogether, as does every host where the clipboard
+// cannot keep a secret out of history and sync.
 func (state *State) hostSupportsPasswordCopy(host Host) bool {
 	if state.options.SensitiveClipboard == nil || !state.options.SensitiveClipboard() {
 		return false
@@ -139,10 +143,14 @@ func connectionProtocolName(host Host) string {
 		return "VNC"
 	case protocolRDP:
 		return "RDP"
+	case protocolSPICE:
+		return "SPICE"
 	case protocolWSL:
 		return "WSL"
 	case protocolADB:
 		return "ADB"
+	case protocolWeb:
+		return "Web"
 	default:
 		return "SSH"
 	}
@@ -197,10 +205,23 @@ func (state *State) resolveHostPasswordForCopy(host Host, title string, retry fu
 }
 
 // askCopyCredentialConfirm prompts the user before copying plaintext password
-// info onto the system clipboard.
+// info onto the system clipboard, unless that confirmation was turned off.
 func (state *State) askCopyCredentialConfirm(host Host, kind credentialCopyKind) {
+	if state.copyCredentialConfirmOff {
+		state.runCredentialCopy(host, kind)
+		return
+	}
 	state.copyCredentialConfirm = copyCredentialConfirm{host: host, kind: kind}
 	state.modal = modalCopyCredentialConfirm
+}
+
+// runCredentialCopy performs the copy the confirmation dialog asked about.
+func (state *State) runCredentialCopy(host Host, kind credentialCopyKind) {
+	if kind == credentialCopyPassword {
+		state.copyHostPassword(host)
+		return
+	}
+	state.copyHostConnectionInfoWithPassword(host)
 }
 
 func (state *State) clickCopyCredentialConfirmDialog(id gfx.ID) {
@@ -208,15 +229,17 @@ func (state *State) clickCopyCredentialConfirmDialog(id gfx.ID) {
 	case hitCopyCredentialConfirmDismiss, hitCopyCredentialConfirmClose, hitCopyCredentialConfirmCancel:
 		state.modal = modalNone
 		state.copyCredentialConfirm = copyCredentialConfirm{}
+	case hitCopyCredentialConfirmQuiet:
+		state.copyCredentialConfirm.quiet = !state.copyCredentialConfirm.quiet
 	case hitCopyCredentialConfirmOK:
 		pending := state.copyCredentialConfirm
 		state.modal = modalNone
 		state.copyCredentialConfirm = copyCredentialConfirm{}
-		if pending.kind == credentialCopyPassword {
-			state.copyHostPassword(pending.host)
-			return
+		if pending.quiet {
+			state.copyCredentialConfirmOff = true
+			state.save()
 		}
-		state.copyHostConnectionInfoWithPassword(pending.host)
+		state.runCredentialCopy(pending.host, pending.kind)
 	}
 }
 
@@ -253,10 +276,15 @@ func (state *State) declareCopyCredentialConfirmDialog() {
 	}
 	seconds := secretClipboardDisplaySeconds(state.secretClipboardClearAfter())
 	description := fmt.Sprintf(descriptionFormat, target, seconds)
-	height := dialogContentHeight(ui.Canvas(), *ui.PageTheme(), dialogViewport(), 520, description, 0)
+	height := dialogContentHeight(ui.Canvas(), *ui.PageTheme(), dialogViewport(), 520, description, dialogCheckRowHeight)
 	dialog := ui.Dialog(ui.DialogSpec{
 		Title: title, Description: description, Width: 520, Height: height, Layer: dialogLayer,
 		Scope: dialogScope, DismissID: hitCopyCredentialConfirmDismiss, CloseID: hitCopyCredentialConfirmClose, InitialFocusID: hitCopyCredentialConfirmCancel,
+	})
+	dialog.Body(func() {
+		ui.Column().Fill().Children(func() {
+			state.declareDialogCheck(hitCopyCredentialConfirmQuiet, m.CloseRunningAsk, pending.quiet, dialogCheckGapAbove, dialogCheckGapBelow)
+		})
 	})
 	dialog.Footer(func() {
 		state.dialogActionFooter(components.ButtonAction{ID: hitCopyCredentialConfirmCancel, Label: m.Cancel, Variant: components.ButtonSecondary},
